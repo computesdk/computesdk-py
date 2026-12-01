@@ -224,6 +224,7 @@ class ComputeSDKSandbox(BaseSandbox):
         scratch = _scratch_path()
         encoded = base64.b64encode(content).decode("ascii")
         dest = shlex.quote(path)
+        staged = shlex.quote(f"{path}.computesdk-{uuid.uuid4().hex[:12]}.tmp")
         try:
             for index, start in enumerate(range(0, max(len(encoded), 1), _B64_CHUNK_CHARS)):
                 await self._sandbox.filesystem.write_file(
@@ -233,7 +234,11 @@ class ComputeSDKSandbox(BaseSandbox):
                 f'parent="$(dirname -- {dest})"; '
                 f'mkdir -p -- "$parent" 2>/dev/null; [ -d "$parent" ] || exit {_NOT_DIR_EXIT}; '
                 f"[ -d {dest} ] && exit {_IS_DIR_EXIT}; "
-                f"cat -- {shlex.quote(scratch)}.part.* | base64 -d > {dest} || exit {_DENIED_EXIT}",
+                # Decode beside the destination and rename, so a failed write keeps the original file.
+                f'tmp={staged}; cat -- {shlex.quote(scratch)}.part.* | base64 -d > "$tmp" '
+                f'|| {{ rm -f -- "$tmp"; exit {_DENIED_EXIT}; }}; '
+                f'[ -e {dest} ] && chmod --reference={dest} "$tmp" 2>/dev/null; '
+                f'mv -f -- "$tmp" {dest} || {{ rm -f -- "$tmp"; exit {_DENIED_EXIT}; }}',
                 timeout=COMMAND_TIMEOUT_LIMIT_S,
             )
         finally:
