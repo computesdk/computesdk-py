@@ -106,9 +106,36 @@ Behavior:
 
 - The workspace root defaults to `/workspace`.
 - The runner destroys the sandbox it created when the run ends.
-- `resume()` reattaches to the saved sandbox if it is still running, otherwise creates a replacement that the SDK hydrates from the workspace snapshot.
+- `resume()` reattaches to the saved sandbox if it is still running. Otherwise a replacement is created on first use, and the SDK hydrates it from the workspace snapshot.
 - Workspace snapshots are tar archives of the workspace.
 - Not supported: PTY sessions, `user=` (sandbox-local users), and mounts that need provider-native support.
+
+### Temporal
+
+The backend works with [Temporal's OpenAI Agents integration](https://docs.temporal.io/develop/python/integrations/openai-agents) (`temporalio-openai-agents`), which runs each sandbox operation as an activity. Register the client on the worker with `SandboxClientProvider` and name it from the workflow:
+
+```python
+from temporalio.openai_agents import OpenAIAgentsPlugin, SandboxClientProvider
+from computesdk.openai_agents import ComputeSDKSandboxClient
+
+plugin = OpenAIAgentsPlugin(
+    sandbox_clients=[SandboxClientProvider("computesdk", ComputeSDKSandboxClient())],
+)
+```
+
+```python
+# In the workflow
+from temporalio.openai_agents.workflow import temporal_sandbox_client
+
+run_config = RunConfig(
+    sandbox=SandboxRunConfig(
+        client=temporal_sandbox_client("computesdk"),
+        options=ComputeSDKSandboxClientOptions(timeout_s=900),
+    )
+)
+```
+
+Session state is serialized into workflow history, so a worker restart mid-run reattaches to the same sandbox. Import `computesdk.openai_agents` inside `workflow.unsafe.imports_passed_through()`.
 
 ## Development
 

@@ -510,9 +510,9 @@ class ComputeSDKSandboxClient(BaseSandboxClient[ComputeSDKSandboxClientOptions])
                 pass
         inner = ComputeSDKSandboxSession.from_state(state, compute=self._compute, sandbox=sandbox)
         if sandbox is None:
+            # Replace lazily: Temporal resumes an already-shut-down session just to delete it.
             state.sandbox_id = ""
             state.workspace_root_ready = False
-            await inner._ensure_sandbox()
         inner._set_start_state_preserved(sandbox is not None)
         return self._wrap_session(inner, instrumentation=self._instrumentation)
 
