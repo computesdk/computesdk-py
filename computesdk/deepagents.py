@@ -247,7 +247,7 @@ class ComputeSDKSandbox(BaseSandbox):
                 f"[ -d {dest} ] && exit {_IS_DIR_EXIT}; "
                 # Decode beside the (symlink-resolved) destination and rename, so a failed write keeps
                 # the original file and a symlink keeps pointing at the file it names.
-                f't={dest}; if [ -L "$t" ]; then t="$(readlink -f -- "$t")" || exit {_DENIED_EXIT}; fi; '
+                f't={dest}; if [ -L "$t" ]; then t="$(readlink -f -- "$t")" || exit {_NOT_DIR_EXIT}; fi; '
                 f'tmp="$t"{suffix}; cat -- {shlex.quote(scratch)}.part.* | base64 -d > "$tmp" '
                 f'|| {{ rm -f -- "$tmp"; exit {_DENIED_EXIT}; }}; '
                 f'[ -e "$t" ] && chmod --reference="$t" "$tmp" 2>/dev/null; '
