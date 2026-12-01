@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -28,6 +28,7 @@ def build_create_body(
     disk_mb: int | None = None,
     provider: str | None = None,
     provider_order: Sequence[str] | None = None,
+    credential_source: Literal["auto", "byok", "house"] | None = None,
     image: str | None = None,
     snapshot_id: str | None = None,
     timeout: float | None = None,
@@ -49,11 +50,15 @@ def build_create_body(
         raise ClientError("bad_request", "Pass size or cpus/memory_mb/disk_mb, not both")
     if provider and provider_order:
         raise ClientError("bad_request", "Pass provider or provider_order, not both")
+    if credential_source and not provider:
+        raise ClientError("bad_request", "credential_source requires provider")
     body: dict[str, Any] = dict(extra or {})
     optional = {
         "size": size,
         "resources": resources or None,
-        "providerOrder": [provider] if provider else (list(provider_order) if provider_order else None),
+        "provider": provider,
+        "providerOrder": list(provider_order) if provider_order else None,
+        "credentialSource": credential_source,
         "image": image,
         "snapshotId": snapshot_id,
         "timeoutMs": int(timeout * 1000) if timeout is not None else None,
@@ -75,9 +80,10 @@ class SandboxManager:
     async def create(self, *, env: Mapping[str, str] | None = None, **options: Any) -> Sandbox:
         """Create a sandbox and wait until it is running.
 
-        Options: ``size``, ``cpus``/``memory_mb``/``disk_mb``, ``provider`` (pin one) or
-        ``provider_order``, ``image``, ``snapshot_id``, ``timeout`` (lifetime, seconds),
-        ``label``, ``secrets``, ``region_class``, ``max_price``, ``order_type``,
+        Options: ``size``, ``cpus``/``memory_mb``/``disk_mb``, ``provider`` (pin one, with optional
+        ``credential_source`` ``"auto"``/``"byok"``/``"house"``) or ``provider_order``, ``image``,
+        ``snapshot_id``, ``timeout`` (lifetime, seconds), ``label``, ``secrets``, ``region_class``,
+        ``max_price``, ``order_type``,
         ``idempotency_key``, ``extra`` (raw body fields). ``env`` is applied to every
         command. With no options the platform routes to its default provider.
 
@@ -99,7 +105,11 @@ class SandboxManager:
 
         while True:
             try:
-                data = await client.post(SANDBOXES, body, timeout=_CREATE_REQUEST_TIMEOUT_S, idempotent=True)
+                # This loop replays network failures itself, so each attempt is capped at the time left.
+                remaining = max(deadline - time.monotonic(), 1.0)
+                data = await client.post(
+                    SANDBOXES, body, timeout=min(_CREATE_REQUEST_TIMEOUT_S, remaining), idempotent=False
+                )
             except ClientError as error:
                 if error.code == "network_error" and time.monotonic() < deadline:
                     await asyncio.sleep(_CREATE_POLL_S)
@@ -127,6 +137,9 @@ class SandboxManager:
                 continue
             if detail["status"] == "creating":
                 raise outcome_unknown()
+            if detail["status"] != "running":
+                reason = detail.get("destroyError") or "it is no longer running"
+                raise ClientError("create_failed", f"Sandbox {detail['id']} is {detail['status']}: {reason}")
             return Sandbox(client, SandboxInfo.from_api(detail), env=env)
 
     async def get(self, sandbox_id: str, *, env: Mapping[str, str] | None = None) -> Sandbox:
