@@ -33,7 +33,7 @@ dependencies = [
 
 [project.optional-dependencies]
 openai-agents = [
-    "openai-agents>=0.26.0",
+    "openai-agents>=0.22.0",
 ]
 
 deepagents = [
