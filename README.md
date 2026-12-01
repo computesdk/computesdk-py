@@ -145,6 +145,10 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents]"
 COMPUTESDK_API_KEY=... .venv/bin/pytest   # live tests create and destroy real sandboxes
 ```
 
+## Releasing
+
+Bump `version` in `pyproject.toml`, merge, then publish a GitHub release tagged `v<version>` (for example `v0.2.0`). The [release workflow](.github/workflows/release.yml) checks that the tag matches the version, builds the sdist and wheel, and uploads them to PyPI through trusted publishing.
+
 ## License
 
 MIT
