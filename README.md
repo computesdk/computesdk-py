@@ -9,6 +9,7 @@ Version 0.2 is a rewrite on the platform API (`https://platform.computesdk.com/a
 ```bash
 pip install computesdk                    # the client
 pip install "computesdk[openai-agents]"   # plus the OpenAI Agents SDK sandbox backend
+pip install "computesdk[deepagents]"      # plus the Deep Agents (LangChain) sandbox backend, Python 3.11+
 ```
 
 Requires Python 3.10+. Create an API key at https://platform.computesdk.com and export it:
@@ -137,10 +138,25 @@ run_config = RunConfig(
 
 Session state is serialized into workflow history, so a worker restart mid-run reattaches to the same sandbox if it is still running (otherwise a replacement is created and hydrated from the workspace snapshot). Note that `resume()` creates the replacement eagerly, so Temporal's post-shutdown `sandbox_client_delete` briefly creates and then destroys an extra sandbox per run. Import `computesdk.openai_agents` inside `workflow.unsafe.imports_passed_through()`.
 
+## Deep Agents (LangChain)
+
+`computesdk.deepagents.ComputeSDKSandbox` is a Deep Agents sandbox backend (`BaseSandbox`), so the agent's shell and filesystem tools run in a ComputeSDK sandbox:
+
+```python
+from deepagents import create_deep_agent
+from computesdk.deepagents import ComputeSDKSandbox
+
+with ComputeSDKSandbox.create(provider="e2b", timeout=900) as backend:
+    agent = create_deep_agent(model="anthropic:claude-sonnet-4-5", backend=backend)
+    agent.invoke({"messages": [{"role": "user", "content": "Write and run a script that prints the kernel version"}]})
+```
+
+`create()` takes the same arguments as `compute.sandbox.create()` and destroys the sandbox when the `with` block exits; `attach(sandbox_id)` wraps an existing sandbox and leaves it running. Both the sync and async (`aexecute`, `aupload_files`, ...) methods are supported. Each command is limited to 290 seconds; a longer one returns exit code 124.
+
 ## Development
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents]"
+python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents,deepagents]" langchain-tests
 .venv/bin/ruff check computesdk tests && .venv/bin/mypy computesdk
 COMPUTESDK_API_KEY=... .venv/bin/pytest   # live tests create and destroy real sandboxes
 ```
