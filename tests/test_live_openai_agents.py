@@ -1,6 +1,7 @@
 """Live tests of the OpenAI Agents SDK backend through the public Runner and session APIs."""
 
 import io
+import os
 import uuid
 from pathlib import Path
 
@@ -92,6 +93,11 @@ async def test_session_files_snapshot_and_resume() -> None:
 
         await session.write(Path("bin/blob.dat"), io.BytesIO(BINARY))
         assert (await session.read(Path("bin/blob.dat"))).read() == BINARY
+        large = os.urandom(10 * 1024 * 1024)
+        await session.write(Path("bin/large.dat"), io.BytesIO(large))
+        assert (await session.read(Path("bin/large.dat"))).read() == large
+        await session.write(Path("empty.txt"), io.BytesIO(b""))
+        assert (await session.read(Path("empty.txt"))).read() == b""
         with pytest.raises(WorkspaceReadNotFoundError):
             await session.read(Path("missing.txt"))
         with pytest.raises(ConfigurationError):

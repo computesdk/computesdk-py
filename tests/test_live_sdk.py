@@ -12,10 +12,12 @@ pytestmark = requires_api_key
 
 async def test_sandbox_lifecycle() -> None:
     async with Compute() as compute:
-        sandbox = await compute.sandbox.create(timeout=600, label=f"py-sdk-test-{uuid.uuid4().hex[:8]}")
+        sandbox = await compute.sandbox.create(
+            provider="superserve", timeout=600, label=f"py-sdk-test-{uuid.uuid4().hex[:8]}"
+        )
         try:
             assert sandbox.info.status == "running"
-            assert sandbox.provider
+            assert sandbox.provider == "superserve"
 
             result = await sandbox.run_command("echo out; echo err >&2; exit 3")
             assert (result.stdout, result.stderr, result.exit_code) == ("out\n", "err\n", 3)
