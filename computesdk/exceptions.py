@@ -1,150 +1,99 @@
-"""
-Custom exceptions for ComputeSDK.
-"""
+"""Errors raised by the ComputeSDK Python client."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any
+
+MARKET_CODES = frozenset(
+    {
+        "market_cap_required",
+        "market_access_required",
+        "limit_not_met",
+        "above_protection_limit",
+        "insufficient_credits",
+        "no_market_capacity",
+        "no_provider_configured",
+        "market_lane_not_approved",
+    }
+)
+
+_STATUS_CODES = {
+    400: "bad_request",
+    401: "unauthenticated",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    413: "payload_too_large",
+    429: "rate_limited",
+}
 
 
-class ComputeSDKError(Exception):
-    """Base exception for all ComputeSDK errors."""
+def code_for_status(status: int) -> str:
+    if status in _STATUS_CODES:
+        return _STATUS_CODES[status]
+    return "server_error" if status >= 500 else "http_error"
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
+
+class ComputeError(Exception):
+    """Base class for every error this package raises."""
+
+    code: str = "error"
+
+
+class ClientError(ComputeError):
+    """An error raised by the client before or instead of an API call."""
+
+    def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
-        self.message = message
-        self.status_code = status_code
+        self.code = code
 
 
-class AuthenticationError(ComputeSDKError):
-    """
-    Authentication failed.
+class ApiError(ComputeError):
+    """A non-2xx response from the platform API.
 
-    Raised when the ComputeSDK API key or provider credentials are invalid.
-    HTTP status code: 401
-    """
-
-    def __init__(self, message: str = "Invalid API key"):
-        super().__init__(message, status_code=401)
-
-
-class ForbiddenError(ComputeSDKError):
-    """
-    Access forbidden.
-
-    Raised when the request is authenticated but not authorized
-    for the requested resource or action.
-    HTTP status code: 403
+    ``code`` is the platform's ``details.code``, else ``code``, else a code derived
+    from the HTTP status. ``retryable`` is true for 429/502/503/504 unless the code is
+    a market code, which never changes on retry.
     """
 
-    def __init__(self, message: str = "Access forbidden"):
-        super().__init__(message, status_code=403)
-
-
-class NotFoundError(ComputeSDKError):
-    """
-    Resource not found.
-
-    Raised when the requested sandbox, file, or other resource
-    does not exist.
-    HTTP status code: 404
-    """
-
-    def __init__(self, message: str = "Resource not found"):
-        super().__init__(message, status_code=404)
-
-
-class ValidationError(ComputeSDKError):
-    """
-    Validation error.
-
-    Raised when request parameters fail validation.
-    HTTP status code: 400
-    """
-
-    def __init__(self, message: str = "Validation error"):
-        super().__init__(message, status_code=400)
-
-
-class RateLimitError(ComputeSDKError):
-    """
-    Rate limit exceeded.
-
-    Raised when too many requests have been made in a short period.
-    HTTP status code: 429
-    """
-
-    def __init__(self, message: str = "Rate limit exceeded", retry_after: Optional[int] = None):
-        super().__init__(message, status_code=429)
-        self.retry_after = retry_after
-
-
-class TimeoutError(ComputeSDKError):
-    """
-    Request timed out.
-
-    Raised when a request exceeds the configured timeout.
-    """
-
-    def __init__(self, message: str = "Request timed out"):
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        body: Any = None,
+        retry_after_s: float | None = None,
+    ) -> None:
         super().__init__(message)
+        self.status = status
+        self.body = body
+        self.retry_after_s = retry_after_s
+        details = body.get("details") if isinstance(body, dict) else None
+        self.details: dict[str, Any] | None = details if isinstance(details, dict) else None
+        detail_code = self.details.get("code") if self.details else None
+        body_code = body.get("code") if isinstance(body, dict) else None
+        if isinstance(detail_code, str):
+            self.code = detail_code
+        elif isinstance(body_code, str):
+            self.code = body_code
+        else:
+            self.code = code_for_status(status)
+        self.retryable = self.code not in MARKET_CODES and status in (429, 502, 503, 504)
 
 
-class WebSocketError(ComputeSDKError):
-    """
-    WebSocket connection or protocol error.
-
-    Raised when there's an issue with the WebSocket connection
-    used for real-time features.
-    """
-
-    def __init__(self, message: str = "WebSocket error"):
-        super().__init__(message)
+class SandboxNotFoundError(ApiError):
+    """The sandbox does not exist or belongs to another organization."""
 
 
-class ConnectionError(ComputeSDKError):
-    """
-    Connection error.
-
-    Raised when unable to connect to the gateway or sandbox.
-    """
-
-    def __init__(self, message: str = "Connection error"):
-        super().__init__(message)
+class CommandTimeoutError(ComputeError):
+    code = "command_timeout"
 
 
-class ConfigurationError(ComputeSDKError):
-    """
-    Configuration error.
-
-    Raised when there's an issue with the SDK configuration,
-    such as missing environment variables or invalid settings.
-    """
-
-    def __init__(self, message: str = "Configuration error"):
-        super().__init__(message)
-
-
-class SandboxError(ComputeSDKError):
-    """
-    Sandbox execution error.
-
-    Raised when there's an error during code or command execution
-    in the sandbox.
-    """
-
-    def __init__(self, message: str, exit_code: Optional[int] = None):
-        super().__init__(message)
-        self.exit_code = exit_code
-
-
-class ProviderError(ComputeSDKError):
-    """
-    Provider-specific error.
-
-    Raised when the underlying provider returns an error.
-    """
-
-    def __init__(self, message: str, provider: Optional[str] = None):
-        super().__init__(message)
-        self.provider = provider
+__all__ = [
+    "ApiError",
+    "ClientError",
+    "CommandTimeoutError",
+    "ComputeError",
+    "MARKET_CODES",
+    "SandboxNotFoundError",
+    "code_for_status",
+]
