@@ -276,9 +276,9 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
         src, dst = shlex.quote(remote), shlex.quote(scratch)
         result = await self._shell(
             f"[ -e {src} ] || exit {_MISSING_EXIT}; [ -d {src} ] && exit {_IS_DIR_EXIT}; "
-            f"base64 < {src} > {dst}.raw && tr -d '\\n' < {dst}.raw > {dst} && rm -f -- {dst}.raw && "
-            f"split -b {_B64_CHUNK_CHARS} -a 6 -- {dst} {dst}.part. && "
-            f"{{ ls -1 -- {dst}.part.* 2>/dev/null || true; }}",
+            # One staged copy: base64 streams into split; a failed read is recorded in .err.
+            f"{{ base64 < {src} || echo $? > {dst}.err; }} | split -b {_B64_CHUNK_CHARS} -a 6 - {dst}.part. && "
+            f"[ ! -e {dst}.err ] && {{ ls -1 -- {dst}.part.* 2>/dev/null || true; }}",
             timeout=COMMAND_TIMEOUT_LIMIT_S,
         )
         try:
@@ -288,6 +288,7 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
                 raise ClientError("read_failed", f"base64 exited {result.exit_code}: {result.stderr.strip()}")
             parts = [line for line in result.stdout.splitlines() if line]
             encoded = [await sandbox.filesystem.read_file(part) for part in parts]
+            # The encoded text keeps base64's line breaks, which b64decode skips.
             return base64.b64decode("".join(encoded))
         finally:
             await self._remove_quietly(scratch)
@@ -315,7 +316,7 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
     async def _remove_quietly(self, remote: str) -> None:
         try:
             quoted = shlex.quote(remote)
-            await self._shell(f"rm -f -- {quoted} {quoted}.raw {quoted}.part.*", timeout=30)
+            await self._shell(f"rm -f -- {quoted}.err {quoted}.part.*", timeout=30)
         except Exception:
             pass
 
