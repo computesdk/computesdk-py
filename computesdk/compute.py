@@ -113,9 +113,10 @@ class SandboxManager:
             except ApiError as error:
                 if not error.retryable:
                     raise
-                if time.monotonic() >= deadline:
+                delay = error.retry_after_s or _CREATE_POLL_S
+                if time.monotonic() + delay >= deadline:
                     raise outcome_unknown() from error
-                await asyncio.sleep(error.retry_after_s or _CREATE_POLL_S)
+                await asyncio.sleep(delay)
                 continue
             except ClientError as error:
                 if error.code == "network_error" and time.monotonic() < deadline:
