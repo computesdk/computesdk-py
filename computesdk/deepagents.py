@@ -32,7 +32,7 @@ except ImportError as exc:  # pragma: no cover
 
 from .compute import Compute
 from .exceptions import CommandTimeoutError
-from .sandbox import COMMAND_TIMEOUT_LIMIT_S, Sandbox
+from .sandbox import COMMAND_LENGTH_LIMIT_BYTES, COMMAND_TIMEOUT_LIMIT_S, Sandbox
 
 T = TypeVar("T")
 
@@ -185,11 +185,20 @@ class ComputeSDKSandbox(BaseSandbox):
 
     async def _execute(self, command: str, timeout: int | None) -> ExecuteResponse:
         limit = COMMAND_TIMEOUT_LIMIT_S if not timeout or timeout <= 0 else min(float(timeout), COMMAND_TIMEOUT_LIMIT_S)
+        script = None
+        if len(command.encode()) > COMMAND_LENGTH_LIMIT_BYTES:
+            # Deep Agents inlines payloads up to its own budget; run oversize commands from a file.
+            script = _scratch_path()
+            await self._sandbox.filesystem.write_file(script, command)
+            command = f". {shlex.quote(script)}"
         try:
             result = await self._sandbox.run_command(command, timeout=limit)
         except CommandTimeoutError:
             message = f"Command timed out after {limit:.0f}s"
             return ExecuteResponse(output=message, exit_code=_TIMEOUT_EXIT, truncated=False)
+        finally:
+            if script is not None:
+                await self._remove_scratch(script)
         output = result.stdout
         if result.stderr:
             output = f"{output}\n{result.stderr}" if output else result.stderr
@@ -275,7 +284,7 @@ class ComputeSDKSandbox(BaseSandbox):
     async def _remove_scratch(self, scratch: str) -> None:
         quoted = shlex.quote(scratch)
         try:
-            await self._sandbox.run_command(f"rm -f -- {quoted}.err {quoted}.part.*", timeout=30)
+            await self._sandbox.run_command(f"rm -f -- {quoted} {quoted}.err {quoted}.part.*", timeout=30)
         except Exception:
             pass
 
