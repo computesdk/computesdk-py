@@ -106,7 +106,7 @@ Behavior:
 
 - The workspace root defaults to `/workspace`.
 - The runner destroys the sandbox it created when the run ends.
-- `resume()` reattaches to the saved sandbox if it is still running. Otherwise a replacement is created on first use, and the SDK hydrates it from the workspace snapshot.
+- `resume()` reattaches to the saved sandbox if it is still running, otherwise creates a replacement that the SDK hydrates from the workspace snapshot.
 - Workspace snapshots are tar archives of the workspace.
 - Not supported: PTY sessions, `user=` (sandbox-local users), and mounts that need provider-native support.
 
