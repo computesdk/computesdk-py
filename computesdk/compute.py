@@ -110,6 +110,13 @@ class SandboxManager:
                 data = await client.post(
                     SANDBOXES, body, timeout=min(_CREATE_REQUEST_TIMEOUT_S, remaining), idempotent=False
                 )
+            except ApiError as error:
+                if not error.retryable:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise outcome_unknown() from error
+                await asyncio.sleep(error.retry_after_s or _CREATE_POLL_S)
+                continue
             except ClientError as error:
                 if error.code == "network_error" and time.monotonic() < deadline:
                     await asyncio.sleep(_CREATE_POLL_S)
