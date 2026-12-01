@@ -1,325 +1,210 @@
-"""
-Gateway client for ComputeSDK.
-
-Provides the main `compute` singleton for interacting with sandboxes
-through the ComputeSDK gateway.
-"""
+"""Entry point: ``Compute`` and the module-level ``compute`` instance."""
 
 from __future__ import annotations
 
-from dataclasses import asdict
-from typing import TYPE_CHECKING, Optional
+import asyncio
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-from .config import GatewayConfig, auto_config
-from .http_client import HTTPClient
-from .types import CreateSandboxOptions
+import httpx
 
-if TYPE_CHECKING:
-    from .sandbox import Sandbox
+from ._client import ClientConfig, PlatformClient
+from .exceptions import MARKET_CODES, ApiError, ClientError, SandboxNotFoundError
+from .sandbox import SANDBOXES, Sandbox
+from .types import SandboxInfo, SandboxSize
+
+_CREATE_REQUEST_TIMEOUT_S = 310.0
+_CREATE_DEADLINE_S = 6 * 60.0
+_CREATE_POLL_S = 2.0
 
 
-class SandboxResource:
-    """
-    Sandbox CRUD operations via the gateway.
+def build_create_body(
+    *,
+    size: SandboxSize | None = None,
+    cpus: float | None = None,
+    memory_mb: int | None = None,
+    disk_mb: int | None = None,
+    provider: str | None = None,
+    provider_order: Sequence[str] | None = None,
+    image: str | None = None,
+    snapshot_id: str | None = None,
+    timeout: float | None = None,
+    label: str | None = None,
+    secrets: Sequence[str] | None = None,
+    region_class: str | None = None,
+    max_price: Mapping[str, Any] | None = None,
+    order_type: str | None = None,
+    idempotency_key: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Maps keyword options to the ``POST /api/v1/sandboxes`` body."""
+    resources = {
+        key: value
+        for key, value in (("cpus", cpus), ("memoryMb", memory_mb), ("ephemeralDiskMb", disk_mb))
+        if value is not None
+    }
+    if size and resources:
+        raise ClientError("bad_request", "Pass size or cpus/memory_mb/disk_mb, not both")
+    if provider and provider_order:
+        raise ClientError("bad_request", "Pass provider or provider_order, not both")
+    body: dict[str, Any] = dict(extra or {})
+    optional = {
+        "size": size,
+        "resources": resources or None,
+        "providerOrder": [provider] if provider else (list(provider_order) if provider_order else None),
+        "image": image,
+        "snapshotId": snapshot_id,
+        "timeoutMs": int(timeout * 1000) if timeout is not None else None,
+        "label": label,
+        "secrets": list(secrets) if secrets is not None else None,
+        "regionClass": region_class,
+        "maxPrice": dict(max_price) if max_price else None,
+        "orderType": order_type,
+    }
+    body.update({key: value for key, value in optional.items() if value is not None})
+    body["idempotencyKey"] = idempotency_key or f"sdk-create:{uuid.uuid4()}"
+    return body
 
-    Provides methods for creating, retrieving, finding, and managing sandboxes.
-    """
 
-    def __init__(self, client: HTTPClient, config: GatewayConfig):
-        self._client = client
-        self._config = config
+class SandboxManager:
+    def __init__(self, compute: Compute) -> None:
+        self._compute = compute
 
-    async def create(self, options: Optional[CreateSandboxOptions] = None) -> "Sandbox":
+    async def create(self, *, env: Mapping[str, str] | None = None, **options: Any) -> Sandbox:
+        """Create a sandbox and wait until it is running.
+
+        Options: ``size``, ``cpus``/``memory_mb``/``disk_mb``, ``provider`` (pin one) or
+        ``provider_order``, ``image``, ``snapshot_id``, ``timeout`` (lifetime, seconds),
+        ``label``, ``secrets``, ``region_class``, ``max_price``, ``order_type``,
+        ``idempotency_key``, ``extra`` (raw body fields). ``env`` is applied to every
+        command. With no options the platform routes to its default provider.
+
+        A network failure replays the create under the same idempotency key, so one
+        call never boots two sandboxes. If the outcome is still unknown after 6
+        minutes, raises ``ClientError("create_outcome_unknown")``.
         """
-        Create a new sandbox.
+        client = self._compute._client
+        body = build_create_body(**options)
+        key = body["idempotencyKey"]
+        deadline = time.monotonic() + _CREATE_DEADLINE_S
 
-        Args:
-            options: Sandbox creation options (timeout, template, metadata, etc.)
-
-        Returns:
-            A Sandbox instance ready for use.
-
-        Example:
-            sandbox = await compute.sandbox.create()
-            sandbox = await compute.sandbox.create(CreateSandboxOptions(
-                timeout=300000,
-                template_id="python-dev",
-                metadata={"project": "my-app"},
-            ))
-        """
-        from .sandbox import Sandbox
-
-        body = {}
-        if options:
-            # Convert dataclass to dict, filtering None values
-            body = {
-                k: v
-                for k, v in {
-                    "timeout": options.timeout,
-                    "templateId": options.template_id,
-                    "metadata": options.metadata,
-                    "envs": options.envs,
-                    "name": options.name,
-                    "namespace": options.namespace,
-                }.items()
-                if v is not None
-            }
-
-        response = await self._client.post("/v1/sandboxes", json=body)
-
-        # Extract data from wrapped response
-        data = response.get("data", response)
-
-        return Sandbox(
-            sandbox_id=data["sandboxId"],
-            sandbox_url=data["url"],
-            token=data["token"],
-            provider=data["provider"],
-            metadata=data.get("metadata"),
-            name=data.get("name"),
-            namespace=data.get("namespace"),
-            gateway_client=self._client,
-        )
-
-    async def get_by_id(self, sandbox_id: str) -> "Sandbox":
-        """
-        Get an existing sandbox by its ID.
-
-        Args:
-            sandbox_id: The unique sandbox identifier
-
-        Returns:
-            A Sandbox instance for the existing sandbox.
-
-        Raises:
-            NotFoundError: If the sandbox does not exist.
-        """
-        from .sandbox import Sandbox
-
-        response = await self._client.get(f"/v1/sandboxes/{sandbox_id}")
-
-        # Extract data from wrapped response
-        data = response.get("data", response)
-
-        return Sandbox(
-            sandbox_id=sandbox_id,
-            sandbox_url=data["url"],
-            token=data["token"],
-            provider=data["provider"],
-            metadata=data.get("metadata"),
-            gateway_client=self._client,
-        )
-
-    async def find(
-        self,
-        name: str,
-        namespace: str = "default",
-    ) -> Optional["Sandbox"]:
-        """
-        Find a sandbox by name and namespace.
-
-        Args:
-            name: Sandbox name
-            namespace: Sandbox namespace (default: "default")
-
-        Returns:
-            A Sandbox instance if found, None otherwise.
-        """
-        from .sandbox import Sandbox
-
-        response = await self._client.post(
-            "/v1/sandboxes/find",
-            json={
-                "name": name,
-                "namespace": namespace,
-            },
-        )
-
-        if response is None:
-            return None
-
-        # Extract data from wrapped response
-        data = response.get("data", response)
-        if data is None:
-            return None
-
-        return Sandbox(
-            sandbox_id=data["sandboxId"],
-            sandbox_url=data["url"],
-            token=data["token"],
-            provider=data["provider"],
-            metadata=data.get("metadata"),
-            name=data.get("name"),
-            namespace=data.get("namespace"),
-            gateway_client=self._client,
-        )
-
-    async def find_or_create(
-        self,
-        name: str,
-        namespace: str = "default",
-        options: Optional[CreateSandboxOptions] = None,
-    ) -> "Sandbox":
-        """
-        Find an existing sandbox or create a new one.
-
-        This is useful for persistent sandboxes that should survive
-        across sessions.
-
-        Args:
-            name: Sandbox name (must be unique within namespace)
-            namespace: Sandbox namespace (default: "default")
-            options: Creation options (used only if creating)
-
-        Returns:
-            A Sandbox instance (existing or newly created).
-
-        Example:
-            # Get or create a development sandbox
-            sandbox = await compute.sandbox.find_or_create(
-                name="my-dev-sandbox",
-                namespace="development",
+        def outcome_unknown() -> ClientError:
+            return ClientError(
+                "create_outcome_unknown",
+                f"Create did not settle within {_CREATE_DEADLINE_S:.0f}s; a sandbox may exist "
+                f"(idempotency key {key}). Check compute.sandbox.list() before retrying.",
             )
-        """
-        from .sandbox import Sandbox
 
-        body: dict = {
-            "name": name,
-            "namespace": namespace,
-        }
+        while True:
+            try:
+                data = await client.post(SANDBOXES, body, timeout=_CREATE_REQUEST_TIMEOUT_S, idempotent=True)
+            except ClientError as error:
+                if error.code == "network_error" and time.monotonic() < deadline:
+                    await asyncio.sleep(_CREATE_POLL_S)
+                    continue
+                if error.code == "network_error":
+                    raise outcome_unknown() from error
+                raise
+            detail = data["sandbox"]
+            while detail["status"] == "creating" and time.monotonic() < deadline:
+                await asyncio.sleep(_CREATE_POLL_S)
+                try:
+                    detail = (await client.get(f"{SANDBOXES}/{detail['id']}"))["sandbox"]
+                except SandboxNotFoundError:
+                    detail = None
+                    break
+                except ApiError as error:
+                    if error.retryable or (error.status >= 500 and error.code not in MARKET_CODES):
+                        continue
+                    raise
+                except ClientError as error:
+                    if error.code == "network_error":
+                        continue
+                    raise
+            if detail is None:
+                continue
+            if detail["status"] == "creating":
+                raise outcome_unknown()
+            return Sandbox(client, SandboxInfo.from_api(detail), env=env)
 
-        if options:
-            if options.timeout is not None:
-                body["timeout"] = options.timeout
-            if options.template_id is not None:
-                body["templateId"] = options.template_id
-            if options.metadata is not None:
-                body["metadata"] = options.metadata
-            if options.envs is not None:
-                body["envs"] = options.envs
+    async def get(self, sandbox_id: str, *, env: Mapping[str, str] | None = None) -> Sandbox:
+        """Attach to an existing sandbox. Raises ``SandboxNotFoundError``."""
+        data = await self._compute._client.get(f"{SANDBOXES}/{sandbox_id}")
+        return Sandbox(self._compute._client, SandboxInfo.from_api(data["sandbox"]), env=env)
 
-        response = await self._client.post("/v1/sandboxes/find-or-create", json=body)
+    async def list(self, *, status: str | None = "running", limit: int = 100) -> list[SandboxInfo]:
+        """List this org's sandboxes, following pagination."""
+        results: list[SandboxInfo] = []
+        cursor: str | None = None
+        while True:
+            data = await self._compute._client.get(
+                SANDBOXES, params={"status": status, "limit": limit, "cursor": cursor}
+            )
+            results.extend(SandboxInfo.from_api(item) for item in data.get("sandboxes") or [])
+            cursor = data.get("nextCursor")
+            if not cursor:
+                return results
 
-        # Extract data from wrapped response
-        data = response.get("data", response)
-
-        return Sandbox(
-            sandbox_id=data["sandboxId"],
-            sandbox_url=data["url"],
-            token=data["token"],
-            provider=data["provider"],
-            metadata=data.get("metadata"),
-            name=data.get("name"),
-            namespace=data.get("namespace"),
-            gateway_client=self._client,
-        )
+    async def destroy(self, sandbox_id: str) -> None:
+        try:
+            await self._compute._client.delete(f"{SANDBOXES}/{sandbox_id}")
+        except SandboxNotFoundError:
+            pass
 
 
 class Compute:
-    """
-    Main ComputeSDK gateway client.
+    """Client for the ComputeSDK platform.
 
-    Provides access to sandbox operations through the ComputeSDK gateway.
-    Can be used with auto-configuration from environment variables or
-    explicit configuration.
-
-    Example (auto-config):
-        from computesdk import compute
-
-        sandbox = await compute.sandbox.create()
-        result = await sandbox.run_code('print("Hello!")', 'python')
-        await sandbox.destroy()
-
-    Example (explicit config):
-        from computesdk import Compute, GatewayConfig
-
-        config = GatewayConfig(
-            api_key="your-api-key",
-            provider="e2b",
-            provider_headers={"X-E2B-API-Key": "your-e2b-key"},
-        )
-        compute = Compute(config=config)
-        sandbox = await compute.sandbox.create()
+    ``api_key`` defaults to ``COMPUTESDK_API_KEY`` (also reads ``COMPUTE_API_KEY``).
+    ``base_url`` defaults to ``https://platform.computesdk.com``; other hosts need
+    ``allow_untrusted_host=True``. ``org`` selects an org for OAuth tokens that span
+    several. Configuration is read on first use, so the module-level ``compute``
+    picks up environment variables set after import.
     """
 
-    def __init__(self, config: Optional[GatewayConfig] = None):
-        """
-        Initialize the Compute client.
-
-        Args:
-            config: Optional explicit configuration. If not provided,
-                   configuration will be auto-detected from environment
-                   variables on first use.
-        """
-        self._config = config
-        self._client: Optional[HTTPClient] = None
-        self._sandbox: Optional[SandboxResource] = None
-
-    def _ensure_config(self) -> GatewayConfig:
-        """Ensure configuration is available, auto-detecting if needed."""
-        if self._config is None:
-            self._config = auto_config()
-        return self._config
-
-    def _ensure_client(self) -> HTTPClient:
-        """Ensure HTTP client is initialized."""
-        if self._client is None:
-            config = self._ensure_config()
-            headers = {
-                "X-ComputeSDK-API-Key": config.api_key,
-                "X-Provider": config.provider,
-                "Content-Type": "application/json",
-                **config.provider_headers,
-            }
-            self._client = HTTPClient(
-                base_url=config.gateway_url,
-                headers=headers,
-                timeout=config.timeout,
-            )
-        return self._client
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        org: str | None = None,
+        allow_untrusted_host: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url
+        self._org = org
+        self._allow_untrusted_host = allow_untrusted_host
+        self._http_client = http_client
+        self._platform: PlatformClient | None = None
+        self.sandbox = SandboxManager(self)
 
     @property
-    def sandbox(self) -> SandboxResource:
-        """
-        Access sandbox operations.
-
-        Returns:
-            SandboxResource for creating and managing sandboxes.
-        """
-        if self._sandbox is None:
-            self._sandbox = SandboxResource(
-                self._ensure_client(),
-                self._ensure_config(),
+    def _client(self) -> PlatformClient:
+        if self._platform is None:
+            self._platform = PlatformClient(
+                ClientConfig.resolve(
+                    api_key=self._api_key,
+                    base_url=self._base_url,
+                    org=self._org,
+                    allow_untrusted_host=self._allow_untrusted_host,
+                ),
+                http_client=self._http_client,
             )
-        return self._sandbox
+        return self._platform
 
-    def set_config(self, config: GatewayConfig) -> None:
-        """
-        Set explicit configuration.
+    async def aclose(self) -> None:
+        if self._platform is not None:
+            await self._platform.aclose()
+            self._platform = None
 
-        This resets any existing client connections.
-
-        Args:
-            config: New gateway configuration
-        """
-        self._config = config
-        self._client = None
-        self._sandbox = None
-
-    async def close(self) -> None:
-        """Close HTTP client connections and release resources."""
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
-
-    async def __aenter__(self) -> "Compute":
-        """Async context manager entry."""
+    async def __aenter__(self) -> Compute:
         return self
 
-    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Async context manager exit."""
-        await self.close()
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
 
 
-# Default singleton instance for convenience
 compute = Compute()
