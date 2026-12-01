@@ -135,7 +135,7 @@ run_config = RunConfig(
 )
 ```
 
-Session state is serialized into workflow history, so a worker restart mid-run reattaches to the same sandbox. Import `computesdk.openai_agents` inside `workflow.unsafe.imports_passed_through()`.
+Session state is serialized into workflow history, so a worker restart mid-run reattaches to the same sandbox if it is still running (otherwise a replacement is created and hydrated from the workspace snapshot). Note that `resume()` creates the replacement eagerly, so Temporal's post-shutdown `sandbox_client_delete` briefly creates and then destroys an extra sandbox per run. Import `computesdk.openai_agents` inside `workflow.unsafe.imports_passed_through()`.
 
 ## Development
 
