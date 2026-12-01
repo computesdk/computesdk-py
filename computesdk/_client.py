@@ -206,26 +206,30 @@ class PlatformClient:
     ) -> AsyncIterator[tuple[str, Any]]:
         """POST and yield ``(event, data)`` pairs from a named-event SSE response."""
         headers = {**self._headers, "accept": "text/event-stream"}
-        async with self._http.stream(
-            "POST",
-            self._url(path),
-            json=json_body,
-            headers=headers,
-            timeout=httpx.Timeout(timeout, connect=15.0) if timeout else httpx.USE_CLIENT_DEFAULT,
-        ) as response:
-            if response.status_code >= 300:
-                await response.aread()
-                raise _error_from_response(response)
-            event = "message"
-            data_lines: list[str] = []
-            async for line in response.aiter_lines():
-                if line == "":
-                    if data_lines:
-                        yield event, json.loads("\n".join(data_lines))
-                    event, data_lines = "message", []
-                elif line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].removeprefix(" "))
-            if data_lines:
-                yield event, json.loads("\n".join(data_lines))
+        # Not retried: the command may already be running.
+        try:
+            async with self._http.stream(
+                "POST",
+                self._url(path),
+                json=json_body,
+                headers=headers,
+                timeout=httpx.Timeout(timeout, connect=15.0) if timeout else httpx.USE_CLIENT_DEFAULT,
+            ) as response:
+                if response.status_code >= 300:
+                    await response.aread()
+                    raise _error_from_response(response)
+                event = "message"
+                data_lines: list[str] = []
+                async for line in response.aiter_lines():
+                    if line == "":
+                        if data_lines:
+                            yield event, json.loads("\n".join(data_lines))
+                        event, data_lines = "message", []
+                    elif line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].removeprefix(" "))
+                if data_lines:
+                    yield event, json.loads("\n".join(data_lines))
+        except httpx.TransportError as exc:
+            raise ClientError("network_error", f"POST {path} stream failed: {exc}") from exc
