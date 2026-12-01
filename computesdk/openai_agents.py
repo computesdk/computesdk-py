@@ -59,7 +59,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
     ) from exc
 
 from .compute import Compute
-from .exceptions import ApiError, ClientError, SandboxNotFoundError
+from .exceptions import ApiError, ClientError, CommandTimeoutError, SandboxNotFoundError
 from .sandbox import COMMAND_TIMEOUT_LIMIT_S, Sandbox
 from .types import SandboxSize
 
@@ -243,7 +243,7 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
         except asyncio.TimeoutError as exc:
             raise ExecTimeoutError(command=parts, timeout_s=timeout, cause=exc) from exc
         except Exception as exc:
-            if isinstance(exc, ClientError) and exc.code == "command_timeout":
+            if isinstance(exc, CommandTimeoutError):
                 raise ExecTimeoutError(command=parts, timeout_s=timeout, cause=exc) from exc
             raise ExecTransportError(
                 command=parts,
