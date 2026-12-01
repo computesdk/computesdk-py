@@ -125,9 +125,12 @@ class ComputeSDKSandbox(BaseSandbox):
                 await compute.aclose()
                 raise
 
+        future = runner.submit(build())
         try:
-            compute, sandbox = runner.run(build())
+            compute, sandbox = future.result()
         except BaseException:
+            if not future.done():
+                _settle_interrupted_open(runner, future, owned=owned)
             runner.close()
             raise
         return cls(_compute=compute, _sandbox=sandbox, _runner=runner, _owned=owned)
@@ -275,6 +278,30 @@ class ComputeSDKSandbox(BaseSandbox):
             await self._sandbox.run_command(f"rm -f -- {quoted}.err {quoted}.part.*", timeout=30)
         except Exception:
             pass
+
+
+def _settle_interrupted_open(runner: _LoopThread, future: Future[tuple[Compute, Sandbox]], *, owned: bool) -> None:
+    """After Ctrl+C mid-create, wait for the create to settle and destroy what it made.
+
+    Stopping the loop instead would strand a sandbox the platform already allocated, with no
+    backend left to destroy it. A second interrupt abandons the wait.
+    """
+    try:
+        compute, sandbox = future.result()
+    except BaseException:
+        return
+
+    async def discard() -> None:
+        try:
+            if owned:
+                await sandbox.destroy()
+        finally:
+            await compute.aclose()
+
+    try:
+        runner.run(discard())
+    except BaseException:
+        pass
 
 
 def _scratch_path() -> str:
