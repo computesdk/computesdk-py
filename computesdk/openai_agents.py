@@ -66,6 +66,8 @@ from .types import SandboxSize
 BACKEND_ID = "computesdk"
 DEFAULT_WORKSPACE_ROOT = "/workspace"
 _EXEC_GRACE_S = 30.0
+# Base64 characters per file-API request; a multiple of 4 well under the platform's 32 MiB limit.
+_B64_CHUNK_CHARS = 4 * 1024 * 1024
 _MISSING_EXIT = 44
 _IS_DIR_EXIT = 45
 
@@ -268,32 +270,42 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
         return f"/tmp/openai-agents-{self.state.session_id.hex}-{uuid.uuid4().hex[:8]}{suffix}"
 
     async def _read_bytes(self, remote: str) -> bytes:
-        """Binary-safe read: base64 the file in the sandbox, then fetch the text."""
+        """Binary-safe read: base64 the file in the sandbox, then fetch the text in chunks."""
         sandbox = await self._ensure_sandbox()
         scratch = self._scratch_path(".b64")
-        src = shlex.quote(remote)
+        src, dst = shlex.quote(remote), shlex.quote(scratch)
         result = await self._shell(
             f"[ -e {src} ] || exit {_MISSING_EXIT}; [ -d {src} ] && exit {_IS_DIR_EXIT}; "
-            f"base64 < {src} | tr -d '\\n' > {shlex.quote(scratch)}"
+            f"base64 < {src} > {dst}.raw && tr -d '\\n' < {dst}.raw > {dst} && rm -f -- {dst}.raw && "
+            f"split -b {_B64_CHUNK_CHARS} -a 6 -- {dst} {dst}.part. && "
+            f"{{ ls -1 -- {dst}.part.* 2>/dev/null || true; }}",
+            timeout=COMMAND_TIMEOUT_LIMIT_S,
         )
         try:
             if result.exit_code in (_MISSING_EXIT, _IS_DIR_EXIT):
                 raise FileNotFoundError(remote)
             if result.exit_code != 0:
                 raise ClientError("read_failed", f"base64 exited {result.exit_code}: {result.stderr.strip()}")
-            return base64.b64decode(await sandbox.filesystem.read_file(scratch))
+            parts = [line for line in result.stdout.splitlines() if line]
+            encoded = [await sandbox.filesystem.read_file(part) for part in parts]
+            return base64.b64decode("".join(encoded))
         finally:
             await self._remove_quietly(scratch)
 
     async def _write_bytes(self, remote: str, payload: bytes) -> None:
-        """Binary-safe write: upload base64 text, decode it into place in the sandbox."""
+        """Binary-safe write: upload base64 text in chunks, decode it into place in the sandbox."""
         sandbox = await self._ensure_sandbox()
         scratch = self._scratch_path(".b64")
-        await sandbox.filesystem.write_file(scratch, base64.b64encode(payload).decode("ascii"))
+        encoded = base64.b64encode(payload).decode("ascii")
         dest = shlex.quote(remote)
         try:
+            for index, start in enumerate(range(0, max(len(encoded), 1), _B64_CHUNK_CHARS)):
+                await sandbox.filesystem.write_file(
+                    f"{scratch}.part.{index:06d}", encoded[start : start + _B64_CHUNK_CHARS]
+                )
             result = await self._shell(
-                f'mkdir -p -- "$(dirname -- {dest})" && base64 -d < {shlex.quote(scratch)} > {dest}'
+                f'mkdir -p -- "$(dirname -- {dest})" && cat -- {shlex.quote(scratch)}.part.* | base64 -d > {dest}',
+                timeout=COMMAND_TIMEOUT_LIMIT_S,
             )
             if result.exit_code != 0:
                 raise ClientError("write_failed", f"base64 -d exited {result.exit_code}: {result.stderr.strip()}")
@@ -302,7 +314,8 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
 
     async def _remove_quietly(self, remote: str) -> None:
         try:
-            await self._shell(f"rm -f -- {shlex.quote(remote)}", timeout=30)
+            quoted = shlex.quote(remote)
+            await self._shell(f"rm -f -- {quoted} {quoted}.raw {quoted}.part.*", timeout=30)
         except Exception:
             pass
 
