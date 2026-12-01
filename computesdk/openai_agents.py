@@ -316,7 +316,7 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
     async def _remove_quietly(self, remote: str) -> None:
         try:
             quoted = shlex.quote(remote)
-            await self._shell(f"rm -f -- {quoted}.err {quoted}.part.*", timeout=30)
+            await self._shell(f"rm -f -- {quoted} {quoted}.err {quoted}.part.*", timeout=30)
         except Exception:
             pass
 
