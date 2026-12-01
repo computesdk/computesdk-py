@@ -129,8 +129,7 @@ class ComputeSDKSandbox(BaseSandbox):
         try:
             compute, sandbox = future.result()
         except BaseException:
-            if not future.done():
-                _settle_interrupted_open(runner, future, owned=owned)
+            _settle_interrupted_open(runner, future, owned=owned)
             runner.close()
             raise
         return cls(_compute=compute, _sandbox=sandbox, _runner=runner, _owned=owned)
@@ -292,7 +291,9 @@ class ComputeSDKSandbox(BaseSandbox):
 
 
 def _settle_interrupted_open(runner: _LoopThread, future: Future[tuple[Compute, Sandbox]], *, owned: bool) -> None:
-    """After Ctrl+C mid-create, wait for the create to settle and destroy what it made.
+    """After an interrupt, wait for the create to settle and destroy what it made.
+
+    Also covers an interrupt that lands after the create finished but before `_open` returned.
 
     Stopping the loop instead would strand a sandbox the platform already allocated, with no
     backend left to destroy it. A second interrupt abandons the wait.
