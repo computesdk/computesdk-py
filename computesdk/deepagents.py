@@ -25,7 +25,7 @@ from concurrent.futures import Future
 from typing import Any, TypeVar
 
 try:
-    from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
+    from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse, WriteResult
     from deepagents.backends.sandbox import BaseSandbox
 except ImportError as exc:  # pragma: no cover
     raise ImportError('computesdk.deepagents requires Deep Agents: pip install "computesdk[deepagents]"') from exc
@@ -80,6 +80,10 @@ class ComputeSDKSandbox(BaseSandbox):
         self._runner = _runner
         self._owned = _owned
         self._closed = False
+        # Agents issue dependent tool calls in parallel (write_file + execute); running backend
+        # operations one at a time, in the order they reach the loop, keeps a write ahead of the
+        # command that reads it. asyncio.Lock wakes waiters first-in, first-out.
+        self._serial = asyncio.Lock()
 
     @classmethod
     def create(
@@ -172,15 +176,19 @@ class ComputeSDKSandbox(BaseSandbox):
         finally:
             self._runner.close()
 
+    async def _one_at_a_time(self, coro: Coroutine[Any, Any, T]) -> T:
+        async with self._serial:
+            return await coro
+
     # -- commands --
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run ``command`` with ``bash -c`` semantics; stdout and stderr are combined."""
-        return self._runner.run(self._execute(command, timeout))
+        return self._runner.run(self._one_at_a_time(self._execute(command, timeout)))
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:  # noqa: ASYNC109
         """Async ``execute`` that does not block the caller's event loop."""
-        return await self._runner.arun(self._execute(command, timeout))
+        return await self._runner.arun(self._one_at_a_time(self._execute(command, timeout)))
 
     async def _execute(self, command: str, timeout: int | None) -> ExecuteResponse:
         limit = COMMAND_TIMEOUT_LIMIT_S if not timeout or timeout <= 0 else min(float(timeout), COMMAND_TIMEOUT_LIMIT_S)
@@ -203,21 +211,32 @@ class ComputeSDKSandbox(BaseSandbox):
             output = f"{output}\n{result.stderr}" if output else result.stderr
         return ExecuteResponse(output=output, exit_code=result.exit_code, truncated=False)
 
+    # -- file writes --
+
+    # BaseSandbox.write() is a mkdir preflight command plus an upload. The upload already creates
+    # parent directories, so writing in one backend operation keeps a parallel `execute` from
+    # running between the two halves and missing the file.
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return _write_result(file_path, self.upload_files([(file_path, content.encode("utf-8"))]))
+
+    async def awrite(self, file_path: str, content: str) -> WriteResult:
+        return _write_result(file_path, await self.aupload_files([(file_path, content.encode("utf-8"))]))
+
     # -- file transfer --
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Write each file (binary-safe), creating parent directories. Errors are per file."""
-        return self._runner.run(self._upload_files(files))
+        return self._runner.run(self._one_at_a_time(self._upload_files(files)))
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return await self._runner.arun(self._upload_files(files))
+        return await self._runner.arun(self._one_at_a_time(self._upload_files(files)))
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Read each file (binary-safe). Errors are per file."""
-        return self._runner.run(self._download_files(paths))
+        return self._runner.run(self._one_at_a_time(self._download_files(paths)))
 
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return await self._runner.arun(self._download_files(paths))
+        return await self._runner.arun(self._one_at_a_time(self._download_files(paths)))
 
     async def _upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         return [FileUploadResponse(path=path, error=await self._upload_one(path, content)) for path, content in files]
@@ -321,3 +340,10 @@ def _scratch_path() -> str:
 
 
 __all__ = ["ComputeSDKSandbox"]
+
+
+def _write_result(file_path: str, responses: list[FileUploadResponse]) -> WriteResult:
+    error = responses[0].error
+    if error:
+        return WriteResult(error=f"Failed to write file '{file_path}': {error}")
+    return WriteResult(path=file_path)
