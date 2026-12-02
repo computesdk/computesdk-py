@@ -80,10 +80,10 @@ class ComputeSDKSandbox(BaseSandbox):
         self._runner = _runner
         self._owned = _owned
         self._closed = False
-        # Agents issue dependent tool calls in parallel (write_file + execute); running backend
-        # operations one at a time, in the order they reach the loop, keeps a write ahead of the
-        # command that reads it. asyncio.Lock wakes waiters first-in, first-out.
-        self._serial = asyncio.Lock()
+        # Agents issue dependent tool calls in parallel (write_file + execute). Each operation waits
+        # for the uploads that reached the loop before it, so a command sees the file written ahead
+        # of it; commands still run concurrently with each other.
+        self._uploads: set[asyncio.Future[Any]] = set()
 
     @classmethod
     def create(
@@ -176,19 +176,24 @@ class ComputeSDKSandbox(BaseSandbox):
         finally:
             self._runner.close()
 
-    async def _one_at_a_time(self, coro: Coroutine[Any, Any, T]) -> T:
-        async with self._serial:
-            return await coro
+    async def _after_uploads(self, coro: Coroutine[Any, Any, T]) -> T:
+        return await _after(list(self._uploads), coro)
+
+    async def _as_upload(self, coro: Coroutine[Any, Any, T]) -> T:
+        task = asyncio.ensure_future(_after(list(self._uploads), coro))
+        self._uploads.add(task)
+        task.add_done_callback(self._uploads.discard)
+        return await task
 
     # -- commands --
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """Run ``command`` with ``bash -c`` semantics; stdout and stderr are combined."""
-        return self._runner.run(self._one_at_a_time(self._execute(command, timeout)))
+        return self._runner.run(self._after_uploads(self._execute(command, timeout)))
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:  # noqa: ASYNC109
         """Async ``execute`` that does not block the caller's event loop."""
-        return await self._runner.arun(self._one_at_a_time(self._execute(command, timeout)))
+        return await self._runner.arun(self._after_uploads(self._execute(command, timeout)))
 
     async def _execute(self, command: str, timeout: int | None) -> ExecuteResponse:
         limit = COMMAND_TIMEOUT_LIMIT_S if not timeout or timeout <= 0 else min(float(timeout), COMMAND_TIMEOUT_LIMIT_S)
@@ -226,17 +231,17 @@ class ComputeSDKSandbox(BaseSandbox):
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """Write each file (binary-safe), creating parent directories. Errors are per file."""
-        return self._runner.run(self._one_at_a_time(self._upload_files(files)))
+        return self._runner.run(self._as_upload(self._upload_files(files)))
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return await self._runner.arun(self._one_at_a_time(self._upload_files(files)))
+        return await self._runner.arun(self._as_upload(self._upload_files(files)))
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Read each file (binary-safe). Errors are per file."""
-        return self._runner.run(self._one_at_a_time(self._download_files(paths)))
+        return self._runner.run(self._after_uploads(self._download_files(paths)))
 
     async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return await self._runner.arun(self._one_at_a_time(self._download_files(paths)))
+        return await self._runner.arun(self._after_uploads(self._download_files(paths)))
 
     async def _upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         return [FileUploadResponse(path=path, error=await self._upload_one(path, content)) for path, content in files]
@@ -347,3 +352,9 @@ def _write_result(file_path: str, responses: list[FileUploadResponse]) -> WriteR
     if error:
         return WriteResult(error=f"Failed to write file '{file_path}': {error}")
     return WriteResult(path=file_path)
+
+
+async def _after(pending: list[asyncio.Future[Any]], coro: Coroutine[Any, Any, T]) -> T:
+    if pending:
+        await asyncio.wait(pending)
+    return await coro
