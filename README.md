@@ -53,7 +53,7 @@ await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeou
 
 | Call | What it does |
 | --- | --- |
-| `run_command(cmd, cwd=, env=, timeout=)` | Run a shell command (up to 290 s) and return `stdout`, `stderr`, `exit_code`. A non-zero exit is returned, not raised. |
+| `run_command(cmd, cwd=, env=, timeout=)` | Run a shell command and return `stdout`, `stderr`, `exit_code`. Timeouts above 790 s use a tracked process automatically. A non-zero exit is returned, not raised. |
 | `run_command(..., on_stdout=, on_stderr=)` | Same, streaming output to callbacks as it arrives. |
 | `start_process(cmd)` / `wait_process(id)` / `kill_process(id)` | Background processes for servers and long jobs. |
 | `filesystem.read_file / write_file / mkdir / readdir / exists / remove` | Text file operations on absolute paths. |
@@ -151,7 +151,7 @@ with ComputeSDKSandbox.create(provider="e2b", timeout=900) as backend:
     agent.invoke({"messages": [{"role": "user", "content": "Write and run a script that prints the kernel version"}]})
 ```
 
-`create()` takes the same arguments as `compute.sandbox.create()` and destroys the sandbox when the `with` block exits; `attach(sandbox_id)` wraps an existing sandbox and leaves it running. Both the sync and async (`aexecute`, `aupload_files`, ...) methods are supported. Each command is limited to 290 seconds; a longer one returns exit code 124.
+`create()` takes the same arguments as `compute.sandbox.create()` and destroys the sandbox when the `with` block exits; `attach(sandbox_id)` wraps an existing sandbox and leaves it running. Both the sync and async (`aexecute`, `aupload_files`, ...) methods are supported. Pass a longer `timeout` in seconds for long commands; the sandbox's own lifetime still applies.
 
 ## Development
 

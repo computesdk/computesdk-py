@@ -71,7 +71,7 @@ class ComputeSDKSandbox(BaseSandbox):
 
     Build one with ``create()`` (new sandbox, destroyed on ``destroy()`` or context exit)
     or ``attach()`` (existing sandbox, left running on context exit). Commands are limited
-    to 290 seconds each; a command that runs longer returns exit code 124.
+    to 790 seconds each; a command that runs longer returns exit code 124.
     """
 
     def __init__(self, *, _compute: Compute, _sandbox: Sandbox, _runner: _LoopThread, _owned: bool) -> None:
@@ -196,7 +196,7 @@ class ComputeSDKSandbox(BaseSandbox):
         return await self._runner.arun(self._after_uploads(self._execute(command, timeout)))
 
     async def _execute(self, command: str, timeout: int | None) -> ExecuteResponse:
-        limit = COMMAND_TIMEOUT_LIMIT_S if not timeout or timeout <= 0 else min(float(timeout), COMMAND_TIMEOUT_LIMIT_S)
+        limit = COMMAND_TIMEOUT_LIMIT_S if not timeout or timeout <= 0 else float(timeout)
         script = None
         if len(command.encode()) > COMMAND_LENGTH_LIMIT_BYTES:
             # Deep Agents inlines payloads up to its own budget; run oversize commands from a file.
