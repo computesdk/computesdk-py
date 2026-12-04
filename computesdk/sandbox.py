@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
+from datetime import datetime
+from inspect import isawaitable
 from typing import Any
 from urllib.parse import quote
 
@@ -13,12 +18,15 @@ from .exceptions import ApiError, ClientError, CommandTimeoutError, SandboxNotFo
 from .types import CommandResult, FileEntry, ProcessInfo, SandboxInfo
 
 SANDBOXES = "/api/v1/sandboxes"
-COMMAND_TIMEOUT_LIMIT_S = 290.0
+COMMAND_TIMEOUT_LIMIT_S = 790.0
+_MAX_PROCESS_TIMEOUT_MS = 2_147_483_647
+_PROCESS_EXIT_GRACE_S = 10.0
 COMMAND_LENGTH_LIMIT_BYTES = 64 * 1024
 FILE_CONTENT_LIMIT_CHARS = 32 * 1024 * 1024
 _BOOTING_RETRY_WINDOW_S = 60.0
 
 OutputCallback = Callable[[str], Awaitable[None] | None]
+_logger = logging.getLogger(__name__)
 
 
 async def _with_booting_retry(call: Callable[[], Awaitable[Any]]) -> Any:
@@ -43,6 +51,24 @@ def _check_command(command: str) -> None:
             "command_too_long",
             f"Commands are limited to {COMMAND_LENGTH_LIMIT_BYTES} bytes; write a script file and run that instead",
         )
+
+
+def _new_output(output: str, total_bytes: object, seen: int) -> tuple[str, int, int]:
+    encoded = output.encode()
+    total = total_bytes if isinstance(total_bytes, int) else len(encoded)
+    added = total - seen
+    if added <= 0:
+        return "", seen, 0
+    return encoded[-added:].decode(errors="replace"), total, max(0, added - len(encoded))
+
+
+def _process_duration_ms(process: ProcessInfo) -> int:
+    try:
+        start = datetime.fromisoformat(process.raw["startedAt"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(process.raw["exitedAt"].replace("Z", "+00:00"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 0
+    return max(0, int((end - start).total_seconds() * 1000))
 
 
 class FileSystem:
@@ -148,10 +174,10 @@ class Sandbox:
         _check_command(command)
         body: dict[str, Any] = {"command": command}
         if timeout is not None:
-            if timeout <= 0 or timeout > COMMAND_TIMEOUT_LIMIT_S:
+            if not math.isfinite(timeout) or not 0.001 <= timeout <= _MAX_PROCESS_TIMEOUT_MS / 1000:
                 raise ClientError(
                     "bad_request",
-                    f"timeout must be in (0, {COMMAND_TIMEOUT_LIMIT_S:.0f}] seconds; use start_process for longer work",
+                    f"timeout must be between 0.001 and {_MAX_PROCESS_TIMEOUT_MS / 1000} seconds",
                 )
             body["timeoutMs"] = int(timeout * 1000)
         if cwd is not None:
@@ -173,13 +199,16 @@ class Sandbox:
     ) -> CommandResult:
         """Run a shell command and wait for it to exit.
 
-        ``timeout`` is in seconds (max 290). Passing ``on_stdout``/``on_stderr`` streams
-        output as it arrives. A non-zero exit code is returned, not raised.
+        ``timeout`` is in seconds. Above 790 seconds the SDK starts one tracked
+        process and waits for it in bounded requests. Output callbacks receive
+        new output as it becomes available. A non-zero exit code is returned.
         """
         body = self._command_body(command, cwd, env, timeout)
         path = f"{SANDBOXES}/{self.id}/commands"
         http_timeout = (timeout or COMMAND_TIMEOUT_LIMIT_S) + 30.0
         try:
+            if timeout is not None and body["timeoutMs"] > COMMAND_TIMEOUT_LIMIT_S * 1000:
+                return await self._run_tracked_command(body, on_stdout, on_stderr)
             if on_stdout is None and on_stderr is None:
                 data = await _with_booting_retry(lambda: self._client.post(path, body, timeout=http_timeout))
                 return CommandResult.from_api(data)
@@ -191,6 +220,53 @@ class Sandbox:
             if error.code in ("command_timeout", "timeout"):
                 raise CommandTimeoutError(str(error)) from error
             raise
+
+    async def _run_tracked_command(
+        self,
+        body: dict[str, Any],
+        on_stdout: OutputCallback | None,
+        on_stderr: OutputCallback | None,
+    ) -> CommandResult:
+        job = await self._start_process(body)
+        deadline = body["timeoutMs"] / 1000 + _PROCESS_EXIT_GRACE_S
+        try:
+            return await asyncio.wait_for(self._follow_command(job.id, on_stdout, on_stderr), timeout=deadline)
+        except (Exception, asyncio.CancelledError) as error:
+            await self._stop_tracked_command(job.id)
+            if isinstance(error, asyncio.TimeoutError):
+                raise CommandTimeoutError(f"Command timed out (job {job.id})") from error
+            raise
+
+    async def _stop_tracked_command(self, job_id: str) -> None:
+        with suppress(ClientError, ApiError, asyncio.TimeoutError):
+            await asyncio.wait_for(self.kill_process(job_id, "SIGKILL"), timeout=10)
+
+    async def _follow_command(
+        self, job_id: str, on_stdout: OutputCallback | None, on_stderr: OutputCallback | None
+    ) -> CommandResult:
+        wait_s = 1.0 if on_stdout is not None or on_stderr is not None else 20.0
+        seen = {"stdout": 0, "stderr": 0}
+        while True:
+            status = await self.wait_process(job_id, timeout=wait_s)
+            for name, output, callback in (
+                ("stdout", status.stdout, on_stdout),
+                ("stderr", status.stderr, on_stderr),
+            ):
+                if callback is not None:
+                    chunk, seen[name], skipped = _new_output(output or "", status.raw.get(f"{name}Bytes"), seen[name])
+                    if skipped:
+                        _logger.warning("Lost %d bytes of %s before polling tracked job %s", skipped, name, job_id)
+                    if chunk:
+                        acknowledgement = callback(chunk)
+                        if isawaitable(acknowledgement):
+                            await acknowledgement
+            if status.status == "exited":
+                return CommandResult(
+                    stdout=status.stdout or "",
+                    stderr=status.stderr or "",
+                    exit_code=status.exit_code if status.exit_code is not None else 128,
+                    duration_ms=_process_duration_ms(status),
+                )
 
     async def _stream(
         self,
@@ -230,13 +306,19 @@ class Sandbox:
         *,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
         stdin: bool = False,
     ) -> ProcessInfo:
-        """Start a background process (servers, jobs longer than 290s)."""
-        body = self._command_body(command, cwd, env, None)
+        """Start a background process, optionally with an execution deadline in seconds."""
+        body = self._command_body(command, cwd, env, timeout)
         if stdin:
             body["stdin"] = True
-        data = await _with_booting_retry(lambda: self._client.post(f"{SANDBOXES}/{self.id}/processes", body))
+        return await self._start_process(body)
+
+    async def _start_process(self, body: dict[str, Any]) -> ProcessInfo:
+        data = await _with_booting_retry(
+            lambda: self._client.post(f"{SANDBOXES}/{self.id}/processes", body, timeout=70.0)
+        )
         return ProcessInfo.from_api(data["process"])
 
     async def get_process(self, process_id: str) -> ProcessInfo:

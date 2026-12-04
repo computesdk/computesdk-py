@@ -235,11 +235,10 @@ class ComputeSDKSandboxSession(BaseSandboxSession):
         if not parts:
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
         command_line = shlex.join(parts)
-        platform_timeout = min(timeout, COMMAND_TIMEOUT_LIMIT_S) if timeout else None
         try:
             sandbox = await self._ensure_sandbox()
             result = await asyncio.wait_for(
-                sandbox.run_command(command_line, cwd=self.state.manifest.root, timeout=platform_timeout),
+                sandbox.run_command(command_line, cwd=self.state.manifest.root, timeout=timeout or None),
                 timeout=(timeout + _EXEC_GRACE_S) if timeout else None,
             )
         except asyncio.TimeoutError as exc:
