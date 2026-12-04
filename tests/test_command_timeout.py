@@ -60,6 +60,24 @@ async def test_transport_failure_does_not_replay_process_start() -> None:
     assert starts == 1
 
 
+async def test_tracking_warns_when_output_has_a_gap(caplog: pytest.LogCaptureFixture) -> None:
+    stdout: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/processes"):
+            return httpx.Response(201, json={"process": {"jobId": "job", "status": "running"}})
+        return httpx.Response(
+            200,
+            json={"process": {"jobId": "job", "status": "exited", "exitCode": 0, "stdout": "tail", "stdoutBytes": 10}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        await sandbox(http).run_command("test", timeout=900, on_stdout=stdout.append)
+
+    assert stdout == ["tail"]
+    assert "Lost 6 bytes of stdout" in caplog.text
+
+
 async def test_client_deadline_attempts_to_kill_tracked_job(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
 

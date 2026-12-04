@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -25,6 +26,7 @@ FILE_CONTENT_LIMIT_CHARS = 32 * 1024 * 1024
 _BOOTING_RETRY_WINDOW_S = 60.0
 
 OutputCallback = Callable[[str], Awaitable[None] | None]
+_logger = logging.getLogger(__name__)
 
 
 async def _with_booting_retry(call: Callable[[], Awaitable[Any]]) -> Any:
@@ -51,13 +53,13 @@ def _check_command(command: str) -> None:
         )
 
 
-def _new_output(output: str, total_bytes: object, seen: int) -> tuple[str, int]:
+def _new_output(output: str, total_bytes: object, seen: int) -> tuple[str, int, int]:
     encoded = output.encode()
     total = total_bytes if isinstance(total_bytes, int) else len(encoded)
     added = total - seen
     if added <= 0:
-        return "", seen
-    return encoded[-added:].decode(errors="replace"), total
+        return "", seen, 0
+    return encoded[-added:].decode(errors="replace"), total, max(0, added - len(encoded))
 
 
 def _process_duration_ms(process: ProcessInfo) -> int:
@@ -252,7 +254,9 @@ class Sandbox:
                 ("stderr", status.stderr, on_stderr),
             ):
                 if callback is not None:
-                    chunk, seen[name] = _new_output(output or "", status.raw.get(f"{name}Bytes"), seen[name])
+                    chunk, seen[name], skipped = _new_output(output or "", status.raw.get(f"{name}Bytes"), seen[name])
+                    if skipped:
+                        _logger.warning("Lost %d bytes of %s before polling tracked job %s", skipped, name, job_id)
                     if chunk:
                         acknowledgement = callback(chunk)
                         if isawaitable(acknowledgement):

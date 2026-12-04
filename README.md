@@ -62,6 +62,8 @@ await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeou
 
 `compute.sandbox.get(id)`, `compute.sandbox.list()` and `compute.sandbox.destroy(id)` manage existing sandboxes. Errors are `ApiError` (with `status`, `code`, `retryable`), `SandboxNotFoundError`, `ClientError` and `CommandTimeoutError`, all subclasses of `ComputeError`.
 
+The sandbox keeps only a tail of tracked command output. If a burst exceeds that tail between polls, callbacks receive the available output and the SDK logs how many bytes were missed.
+
 ## Configuration
 
 | Setting | Argument | Environment |
