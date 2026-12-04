@@ -70,8 +70,9 @@ class ComputeSDKSandbox(BaseSandbox):
     """A Deep Agents ``SandboxBackendProtocol`` backed by a ComputeSDK platform sandbox.
 
     Build one with ``create()`` (new sandbox, destroyed on ``destroy()`` or context exit)
-    or ``attach()`` (existing sandbox, left running on context exit). Commands are limited
-    to 790 seconds each; a command that runs longer returns exit code 124.
+    or ``attach()`` (existing sandbox, left running on context exit). Commands default
+    to a 790-second timeout; pass a longer ``timeout`` for longer commands.
+    Command timeout errors are reported as exit code 124.
     """
 
     def __init__(self, *, _compute: Compute, _sandbox: Sandbox, _runner: _LoopThread, _owned: bool) -> None:

@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from computesdk._client import ClientConfig, PlatformClient
-from computesdk.exceptions import ClientError, CommandTimeoutError
+from computesdk.exceptions import ApiError, ClientError, CommandTimeoutError
 from computesdk.sandbox import Sandbox
 from computesdk.types import SandboxInfo
 
@@ -117,4 +117,29 @@ async def test_cancelling_long_command_stops_the_tracked_job() -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+    assert calls == ["processes", "wait", "kill"]
+
+
+@pytest.mark.parametrize("fail_callback", [True, False])
+async def test_follow_failure_stops_the_tracked_job(fail_callback: bool) -> None:
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path.rsplit("/", 1)[1])
+        if calls[-1] == "processes":
+            return httpx.Response(201, json={"process": {"jobId": "job", "status": "running"}})
+        if calls[-1] == "wait":
+            if not fail_callback:
+                return httpx.Response(403, json={"error": "wait rejected"})
+            return httpx.Response(200, json={"process": {"jobId": "job", "status": "running", "stdout": "hi"}})
+        assert calls[-1] == "kill"
+        assert json.loads(request.content) == {"signal": "SIGKILL"}
+        return httpx.Response(204)
+
+    def callback(_: str) -> None:
+        raise ValueError("callback failed")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(ValueError if fail_callback else ApiError, match="callback failed|wait rejected"):
+            await sandbox(http).run_command("test", timeout=900, on_stdout=callback)
     assert calls == ["processes", "wait", "kill"]

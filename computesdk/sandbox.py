@@ -231,12 +231,11 @@ class Sandbox:
         deadline = body["timeoutMs"] / 1000 + _PROCESS_EXIT_GRACE_S
         try:
             return await asyncio.wait_for(self._follow_command(job.id, on_stdout, on_stderr), timeout=deadline)
-        except asyncio.CancelledError:
+        except (Exception, asyncio.CancelledError) as error:
             await self._stop_tracked_command(job.id)
+            if isinstance(error, asyncio.TimeoutError):
+                raise CommandTimeoutError(f"Command timed out (job {job.id})") from error
             raise
-        except asyncio.TimeoutError as error:
-            await self._stop_tracked_command(job.id)
-            raise CommandTimeoutError(f"Command timed out (job {job.id})") from error
 
     async def _stop_tracked_command(self, job_id: str) -> None:
         with suppress(ClientError, ApiError, asyncio.TimeoutError):
