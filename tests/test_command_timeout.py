@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -75,3 +76,27 @@ async def test_client_deadline_attempts_to_kill_tracked_job(monkeypatch: pytest.
         with pytest.raises(CommandTimeoutError, match="job"):
             await sandbox(http).run_command("test", timeout=900)
     assert calls == ["processes", "kill"]
+
+
+async def test_cancelling_long_command_stops_the_tracked_job() -> None:
+    waiting = asyncio.Event()
+    calls = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path.rsplit("/", 1)[1])
+        if calls[-1] == "processes":
+            return httpx.Response(201, json={"process": {"jobId": "job", "status": "running"}})
+        if calls[-1] == "wait":
+            waiting.set()
+            await asyncio.Future()
+        assert calls[-1] == "kill"
+        assert json.loads(request.content) == {"signal": "SIGKILL"}
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        task = asyncio.create_task(sandbox(http).run_command("test", timeout=900))
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert calls == ["processes", "wait", "kill"]
