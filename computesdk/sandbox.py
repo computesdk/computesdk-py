@@ -208,7 +208,18 @@ class Sandbox:
         http_timeout = (timeout or COMMAND_TIMEOUT_LIMIT_S) + 30.0
         try:
             if timeout is not None and body["timeoutMs"] > COMMAND_TIMEOUT_LIMIT_S * 1000:
-                return await self._run_tracked_command(body, on_stdout, on_stderr)
+                try:
+                    job = await self._start_process(body)
+                except ApiError as error:
+                    if error.code != "process_runtime_unavailable":
+                        raise
+                    # The image can't run the daemon and nothing started: run
+                    # the command buffered at the route limit instead.
+                    _logger.warning("%s; running the command with a %ds timeout", error, COMMAND_TIMEOUT_LIMIT_S)
+                    body = {**body, "timeoutMs": int(COMMAND_TIMEOUT_LIMIT_S * 1000)}
+                    http_timeout = COMMAND_TIMEOUT_LIMIT_S + 30.0
+                else:
+                    return await self._follow_tracked_command(job, body, on_stdout, on_stderr)
             if on_stdout is None and on_stderr is None:
                 data = await _with_booting_retry(lambda: self._client.post(path, body, timeout=http_timeout))
                 return CommandResult.from_api(data)
@@ -221,13 +232,13 @@ class Sandbox:
                 raise CommandTimeoutError(str(error)) from error
             raise
 
-    async def _run_tracked_command(
+    async def _follow_tracked_command(
         self,
+        job: ProcessInfo,
         body: dict[str, Any],
         on_stdout: OutputCallback | None,
         on_stderr: OutputCallback | None,
     ) -> CommandResult:
-        job = await self._start_process(body)
         deadline = body["timeoutMs"] / 1000 + _PROCESS_EXIT_GRACE_S
         try:
             return await asyncio.wait_for(self._follow_command(job.id, on_stdout, on_stderr), timeout=deadline)

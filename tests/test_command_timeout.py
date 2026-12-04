@@ -143,3 +143,44 @@ async def test_follow_failure_stops_the_tracked_job(fail_callback: bool) -> None
         with pytest.raises(ValueError if fail_callback else ApiError, match="callback failed|wait rejected"):
             await sandbox(http).run_command("test", timeout=900, on_stdout=callback)
     assert calls == ["processes", "wait", "kill"]
+
+
+async def test_runtime_unavailable_runs_the_command_buffered_once(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rsplit("/sandboxes/sandbox", 1)[1]
+        calls.append((path, json.loads(request.content)))
+        if path == "/processes":
+            return httpx.Response(
+                501,
+                json={
+                    "error": "This sandbox image can't run tracked processes: musl libc",
+                    "code": "process_runtime_unavailable",
+                },
+            )
+        assert path == "/commands"
+        return httpx.Response(200, json={"stdout": "ok\n", "stderr": "", "exitCode": 0, "durationMs": 5})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        result = await sandbox(http).run_command("test", timeout=1800, cwd="/work")
+
+    assert calls == [
+        ("/processes", {"command": "test", "timeoutMs": 1800000, "cwd": "/work"}),
+        ("/commands", {"command": "test", "timeoutMs": 790000, "cwd": "/work"}),
+    ]
+    assert result.stdout == "ok\n"
+    assert "running the command with a 790s timeout" in caplog.text
+
+
+async def test_other_start_failures_are_not_retried_buffered() -> None:
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path.rsplit("/", 1)[1])
+        return httpx.Response(502, json={"error": "Process failed to start in the sandbox"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(ApiError, match="failed to start"):
+            await sandbox(http).run_command("test", timeout=1800)
+    assert paths == ["processes"]

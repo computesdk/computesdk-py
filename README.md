@@ -53,7 +53,7 @@ await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeou
 
 | Call | What it does |
 | --- | --- |
-| `run_command(cmd, cwd=, env=, timeout=)` | Run a shell command and return `stdout`, `stderr`, `exit_code`. Timeouts above 790 s use a tracked process automatically. A non-zero exit is returned, not raised. |
+| `run_command(cmd, cwd=, env=, timeout=)` | Run a shell command and return `stdout`, `stderr`, `exit_code`. Timeouts above 790 s use a tracked process automatically; on images that can't run one (bare Alpine without Node.js), the command runs once with a 790 s timeout and a warning is logged. A non-zero exit is returned, not raised. |
 | `run_command(..., on_stdout=, on_stderr=)` | Same, streaming output to callbacks as it arrives. |
 | `start_process(cmd)` / `wait_process(id)` / `kill_process(id)` | Background processes for servers and long jobs. |
 | `filesystem.read_file / write_file / mkdir / readdir / exists / remove` | Text file operations on absolute paths. |
