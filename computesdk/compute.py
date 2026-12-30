@@ -111,7 +111,8 @@ class SandboxManager:
                     SANDBOXES, body, timeout=min(_CREATE_REQUEST_TIMEOUT_S, remaining), idempotent=False
                 )
             except ApiError as error:
-                if not error.retryable:
+                # An unresolved create may still finish; the platform asks for a replay of the same key.
+                if not error.retryable and error.code != "sandbox_create_unresolved":
                     raise
                 delay = error.retry_after_s or _CREATE_POLL_S
                 if time.monotonic() + delay >= deadline:

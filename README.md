@@ -10,6 +10,7 @@ Version 0.2 is a rewrite on the platform API (`https://platform.computesdk.com/a
 pip install computesdk                    # the client
 pip install "computesdk[openai-agents]"   # plus the OpenAI Agents SDK sandbox backend
 pip install "computesdk[deepagents]"      # plus the Deep Agents (LangChain) sandbox backend, Python 3.11+
+pip install "computesdk[harbor]"          # plus the Harbor (Terminal-Bench) environment, Python 3.12+
 ```
 
 Requires Python 3.10+. Create an API key at https://platform.computesdk.com and export it:
@@ -155,10 +156,27 @@ with ComputeSDKSandbox.create(provider="e2b", timeout=900) as backend:
 
 `create()` takes the same arguments as `compute.sandbox.create()` and destroys the sandbox when the `with` block exits; `attach(sandbox_id)` wraps an existing sandbox and leaves it running. Both the sync and async (`aexecute`, `aupload_files`, ...) methods are supported. Pass a longer `timeout` in seconds for long commands; the sandbox's own lifetime still applies.
 
+## Harbor (Terminal-Bench)
+
+`computesdk.harbor.ComputeSDKEnvironment` is a [Harbor](https://www.harborframework.com) environment, so Harbor trials run in ComputeSDK sandboxes:
+
+```bash
+harbor run -d terminal-bench/terminal-bench@v4.1.0 -a codex -m openai/gpt-6-luna \
+    -e computesdk.harbor:ComputeSDKEnvironment --ek provider_order=daytona,modal
+```
+
+Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; tasks without a prebuilt image are rejected. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
+
+Every trial keeps a trace in `<trial>/computesdk/`: `events.jsonl` has each sandbox create and destroy, command, transfer and resource sample (known secret values are removed), and `live/` has the agent's and grader's files, copied while they grow. Follow a job's stages, tokens and spend with:
+
+```bash
+python -m computesdk.harbor_watch jobs/<job> --budget 5 --stop-pid <harbor pid>   # stops the job at 90% of the budget
+```
+
 ## Development
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents,deepagents]" langchain-tests
+python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents,deepagents,harbor]" langchain-tests
 .venv/bin/ruff check computesdk tests && .venv/bin/mypy computesdk
 COMPUTESDK_API_KEY=... .venv/bin/pytest   # live tests create and destroy real sandboxes
 ```
