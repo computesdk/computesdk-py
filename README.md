@@ -165,9 +165,9 @@ harbor run -d terminal-bench/terminal-bench@v4.1.0 -a codex -m openai/gpt-6-luna
     -e computesdk.harbor:ComputeSDKEnvironment --ek provider_order=daytona,modal
 ```
 
-Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; tasks without a prebuilt image are rejected. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
+Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
 
-Every trial keeps a trace in `<trial>/computesdk/`: `events.jsonl` has each sandbox create and destroy, command, transfer and resource sample (known secret values are removed), and `live/` has the agent's and grader's files, copied while they grow. Follow a job's stages, tokens and spend with:
+Every trial keeps a trace in `<trial>/computesdk/`: `events.jsonl` has each sandbox create and destroy, command, transfer and resource sample (known secret values are removed), and `live/` has the agent's and grader's files, copied while they grow; the last few seconds may be missing there, but Harbor's own copy under `<trial>/agent` is complete. Follow a job's stages, tokens and spend with:
 
 ```bash
 python -m computesdk.harbor_watch jobs/<job> --budget 5 --stop-pid <harbor pid>   # stops the job at 90% of the budget
