@@ -159,14 +159,16 @@ with ComputeSDKSandbox.create(provider="e2b", timeout=900) as backend:
 
 ## Harbor (Terminal-Bench)
 
-`computesdk.harbor.ComputeSDKEnvironment` is a [Harbor](https://www.harborframework.com) environment, so Harbor trials run in ComputeSDK sandboxes:
+`computesdk.harbor.ComputeSDKEnvironment` (beta) is a [Harbor](https://www.harborframework.com) environment, so Harbor trials run in ComputeSDK sandboxes:
 
 ```bash
 harbor run -d terminal-bench/terminal-bench@v4.1.0 -a codex -m openai/gpt-6-luna \
     -e computesdk.harbor:ComputeSDKEnvironment --ek provider_order=daytona,modal
 ```
 
-Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `lease_sec`, `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
+It needs your own provider key (BYOK) connected to ComputeSDK, because managed accounts refuse custom images and raw resource sizes. `daytona`, `daytona-v0`, `modal`, `microsandbox` and `promigence` each passed one graded Terminal-Bench task; no other provider has passed it yet.
+
+Each sandbox boots the task's prebuilt `docker_image` on that account, trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `lease_sec`, `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
 
 If the machine running Harbor dies, its sandboxes end by themselves about `lease_sec` (default 900) after its last renewal. On Daytona the sandbox gets a short lifetime that the adapter keeps extending (a new sandbox starts with about 7 minutes more). Modal can't extend one, so there, and on any other provider for now, a small process inside the sandbox ends it instead; the platform may list it as running until `sandbox_timeout_sec`. A run also loses its sandboxes if it can't reach the platform for that long.
 
