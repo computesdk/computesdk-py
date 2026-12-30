@@ -99,6 +99,7 @@ class SandboxManager:
         deadline = time.monotonic() + _CREATE_DEADLINE_S
         backoff = _CREATE_POLL_S
         sandbox_id: str | None = None
+        refusal: ApiError | None = None
 
         def outcome_unknown() -> ClientError:
             return ClientError(
@@ -120,8 +121,18 @@ class SandboxManager:
                 server_error = error.status >= 500 and error.code not in MARKET_CODES
                 if not (error.retryable or server_error or error.code == "sandbox_create_unresolved"):
                     raise
+                if error.code == "sandbox_create_unresolved" and refusal is not None:
+                    # The provider failed the create and the platform will not try this key again.
+                    raise refusal from error
                 details = error.details or {}
+                if "attempts" in details:
+                    # Only a 502 can place again on a replay; other refusals repeat the same answer.
+                    if error.status != 502:
+                        raise
+                    refusal = error
                 sandbox_id = details.get("sandboxId") or sandbox_id
+                if error.status == 502 and sandbox_id is not None and await self._is_destroyed(sandbox_id):
+                    raise ClientError("create_failed", f"Sandbox {sandbox_id} was destroyed: {error}") from error
                 delay = error.retry_after_s or backoff
                 backoff = min(backoff * 2, _CREATE_REPLAY_MAX_S)
                 if time.monotonic() + delay >= deadline:
@@ -163,6 +174,12 @@ class SandboxManager:
                 reason = detail.get("destroyError") or "it is no longer running"
                 raise ClientError("create_failed", f"Sandbox {detail['id']} is {detail['status']}: {reason}")
             return Sandbox(client, SandboxInfo.from_api(detail), env=env)
+
+    async def _is_destroyed(self, sandbox_id: str) -> bool:
+        try:
+            return (await self.get(sandbox_id)).info.status == "destroyed"
+        except (ApiError, ClientError):
+            return False
 
     async def get(self, sandbox_id: str, *, env: Mapping[str, str] | None = None) -> Sandbox:
         """Attach to an existing sandbox. Raises ``SandboxNotFoundError``."""

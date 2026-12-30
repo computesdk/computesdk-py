@@ -306,6 +306,7 @@ class Sandbox:
                     exit_code=int(data.get("exitCode", -1)),
                     duration_ms=int(data.get("durationMs") or 0),
                     command_id=data.get("commandId"),
+                    timed_out=bool(data.get("timedOut")),
                 )
             elif event == "error":
                 raise ApiError(500, str(data.get("error") or data.get("message") or "command failed"), data)

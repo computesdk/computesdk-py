@@ -133,7 +133,7 @@ def read_trial(trial_dir: Path, prices: Mapping[str, float], now: float | None =
     rates: dict[str, tuple[float, float]] = {}
     for event in _json_lines(trial_dir / TRACE_DIR / EVENTS_FILE):
         kind = event["event"]
-        role = "verifier" if "verifier" in event["session"] else "agent"
+        role = "verifier" if "__verifier__" in event["session"] else "agent"
         sandbox_id = str(event.get("sandbox_id"))
         if kind == "create_start":
             view.stage = f"{role}: creating sandbox"

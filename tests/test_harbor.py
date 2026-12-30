@@ -19,7 +19,7 @@ from harbor.models.task.config import EnvironmentConfig  # noqa: E402
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 import computesdk.harbor as harbor_module  # noqa: E402
-from computesdk import ClientError, Compute  # noqa: E402
+from computesdk import ApiError, ClientError, Compute  # noqa: E402
 from computesdk.harbor import ComputeSDKEnvironment  # noqa: E402
 from computesdk.harbor_watch import EventLog, read_trial  # noqa: E402
 
@@ -31,7 +31,7 @@ class FakePlatform:
         self.creates: list[dict[str, Any]] = []
         self.commands: list[dict[str, Any]] = []
         self.destroyed: list[str] = []
-        self.create_errors: dict[str, httpx.Response] = {}
+        self.create_errors: dict[str, httpx.Response | list[httpx.Response]] = {}
         self.never_exits = False
         self.create_gate: asyncio.Event | None = None
         self.exit_codes: dict[str, int] = {}
@@ -41,7 +41,8 @@ class FakePlatform:
         self.extends: list[int] = []
         self.extend_errors: list[httpx.Response] = []
         self.file_errors: list[httpx.Response] = []
-        self.cost: dict[str, float] = {"costUsd": 0.25}
+        self.listed: list[dict[str, Any]] = []
+        self.cost: dict[str, Any] = {"costUsd": 0.25}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0)
@@ -51,7 +52,10 @@ class FakePlatform:
             self.creates.append(body)
             if self.create_gate is not None:
                 await self.create_gate.wait()
-            if error := self.create_errors.get(body["provider"]):
+            error = self.create_errors.get(body["provider"])
+            if isinstance(error, list):
+                return error.pop(0) if len(error) > 1 else error[0]
+            if error:
                 return error
             return httpx.Response(
                 201,
@@ -65,6 +69,8 @@ class FakePlatform:
                     }
                 },
             )
+        if request.method == "GET" and path == "":
+            return httpx.Response(200, json={"sandboxes": self.listed})
         if request.method == "GET" and path == "/sb":
             status = self.statuses.pop(0) if self.statuses else "destroyed"
             return httpx.Response(200, json={"sandbox": {"id": "sb", "status": status, "cost": self.cost}})
@@ -149,7 +155,7 @@ async def test_start_falls_back_to_the_next_provider(tmp_path: Path, platform: F
     assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
 
 
-async def test_unresolved_create_is_replayed_instead_of_booting_a_second_sandbox(
+async def test_unresolved_create_is_replayed_then_tried_elsewhere(
     tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     compute_module = import_module("computesdk.compute")
@@ -159,10 +165,39 @@ async def test_unresolved_create_is_replayed_instead_of_booting_a_second_sandbox
         409, json={"error": "Sandbox create is unresolved", "code": "sandbox_create_unresolved"}
     )
     env = environment(tmp_path)
+    await env.start(force_build=False)
+    *replays, last = platform.creates
+    assert {create["provider"] for create in replays} == {"daytona"}
+    assert len({create["idempotencyKey"] for create in replays}) == 1
+    assert last["provider"] == "modal"
+    # The first create finished late, so the trial's end looks for it again.
+    platform.listed = [{"id": "sb", "status": "running", "provider": "daytona", "label": "harbor:trial-1"}]
+    await env.stop(delete=True)
+    assert platform.destroyed == ["sb", "sb"]
+
+
+async def test_unresolved_create_without_a_lease_is_not_tried_elsewhere(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    platform.create_errors["daytona"] = refused_create()[1]
+    env = environment(tmp_path, lease_sec=0)
     with pytest.raises(ClientError, match="did not settle"):
         await env.start(force_build=False)
     assert {create["provider"] for create in platform.creates} == {"daytona"}
-    assert len({create["idempotencyKey"] for create in platform.creates}) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "details"),
+    [(503, {"attempts": []}), (502, {"sandboxId": "sb"})],
+)
+async def test_final_create_failure_falls_back_at_once(
+    tmp_path: Path, platform: FakePlatform, status: int, details: dict[str, Any]
+) -> None:
+    platform.create_errors["daytona"] = httpx.Response(status, json={"error": "refused", "details": details})
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
 
 
 async def test_server_error_on_create_is_replayed_under_the_same_key(
@@ -190,14 +225,51 @@ async def test_refused_placement_falls_back_after_the_create_deadline(
     assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
 
 
+def refused_create() -> list[httpx.Response]:
+    """What the platform answers when the provider fails a create on the caller's own account."""
+    unresolved = {"error": "unresolved", "details": {"code": "sandbox_create_unresolved"}}
+    refused = {"error": "refused", "details": {"attempts": [{"provider": "daytona", "error": "failed"}]}}
+    return [httpx.Response(502, json=refused), httpx.Response(409, json=unresolved)]
+
+
+async def test_failed_create_on_own_keys_falls_back_without_waiting(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_POLL_S", 0.001)
+    platform.create_errors["daytona"] = refused_create()
+    platform.listed = [
+        {"id": "left", "status": "creating", "provider": "daytona", "label": "harbor:trial-1", "placementAttempts": [1]}
+    ]
+    env = environment(tmp_path)
+    await asyncio.wait_for(env.start(force_build=False), timeout=5)
+    await env.stop(delete=True)
+    assert [create["provider"] for create in platform.creates] == ["daytona", "daytona", "modal"]
+    assert read_trial(tmp_path / "trial", {}).sandboxes == {"left": False, "sb": True}
+
+
+async def test_unnamed_sandbox_of_an_unknown_create_is_found_by_its_label(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    platform.create_errors["daytona"] = refused_create()[1]
+    platform.listed = [
+        {"id": "other", "status": "running", "provider": "daytona", "label": "harbor:trial-2"},
+        {"id": "sb", "status": "running", "provider": "daytona", "label": "harbor:trial-1"},
+    ]
+    env = environment(tmp_path, provider_order="daytona")
+    with pytest.raises(RuntimeError, match="did not settle"):
+        await env.start(force_build=False)
+    assert platform.destroyed == ["sb"]
+
+
 async def test_sandbox_of_an_unresolved_create_is_destroyed(
     tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
     details = {"code": "sandbox_create_unresolved", "sandboxId": "sb"}
     platform.create_errors["daytona"] = httpx.Response(503, json={"error": "in progress", "details": details})
-    env = environment(tmp_path)
-    with pytest.raises(ClientError, match="did not settle"):
+    env = environment(tmp_path, provider_order="daytona")
+    with pytest.raises(RuntimeError, match="did not settle"):
         await env.start(force_build=False)
     assert platform.destroyed == ["sb"]
     assert read_trial(tmp_path / "trial", {}).sandboxes == {"sb": True}
@@ -392,7 +464,7 @@ async def test_exec_runs_bash_in_the_image_workdir(tmp_path: Path, platform: Fak
 async def test_exec_reports_a_timeout_as_exit_124_and_kills_the_command(tmp_path: Path, platform: FakePlatform) -> None:
     env = environment(tmp_path)
     await env.start(force_build=False)
-    timed_out = {"exitCode": 124, "stderr": "Command timed out after 1000ms"}
+    timed_out = {"exitCode": 124, "stderr": "Command timed out after 1000ms", "timedOut": True}
     for answer in (
         httpx.Response(504, json={"error": "timed out", "code": "command_timeout"}),
         httpx.Response(200, json=timed_out),
@@ -401,6 +473,42 @@ async def test_exec_reports_a_timeout_as_exit_124_and_kills_the_command(tmp_path
         result = await env.exec("sleep 99", timeout_sec=1)
         assert result.return_code == 124
         assert "kill -9" in platform.commands[-1]["command"]
+
+
+async def test_provider_timeout_kills_a_command_that_wrote_to_stderr(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    reply = {"stdout": "", "stderr": "progress", "exitCode": 124, "timedOut": True}
+    platform.replies = [("make", httpx.Response(200, json=reply))]
+    assert (await env.exec("make", timeout_sec=5)).return_code == 124
+    assert "kill -9" in platform.commands[-1]["command"]
+
+
+async def test_server_error_after_the_timeout_is_a_timeout(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    run_command = env._sandbox.run_command
+
+    async def slow(command: str, **options: Any) -> Any:
+        if "make" in command:
+            await asyncio.sleep(0.02)
+        return await run_command(command, **options)
+
+    env._sandbox.run_command = slow
+    platform.replies = [("make", httpx.Response(500, json={"error": "Deadline exceeded"}))]
+    assert (await env._sandbox_exec("make", shell="sh", timeout_sec=0.01)).return_code == 124
+    platform.replies = [("make", httpx.Response(500, json={"error": "boom"}))]
+    with pytest.raises(ApiError):
+        await env.exec("make", timeout_sec=5)
+
+
+async def test_cut_output_is_recorded(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    reply = {"stdout": "end", "stderr": "", "exitCode": 0, "truncated": True}
+    platform.replies = [("make", httpx.Response(200, json=reply))]
+    await env.exec("make", timeout_sec=5)
+    assert '"output_truncated"' in (tmp_path / "trial/computesdk/events.jsonl").read_text()
 
 
 async def test_long_quoted_command_for_another_user_stays_under_the_length_limit(
@@ -447,6 +555,31 @@ async def test_file_write_is_retried_after_a_server_error(
     platform.file_errors = [httpx.Response(500)]
     await env.upload_file(tmp_path / "environment/Dockerfile", "/Dockerfile")
     assert not platform.file_errors
+
+
+async def test_transfer_command_is_retried_after_a_server_error(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path, watch_interval_sec=0, lease_sec=0)
+    await env.start(force_build=False)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(harbor_module.asyncio, "sleep", no_sleep)
+    platform.replies = [("base64 -d", httpx.Response(500, json={"error": "boom"}))]
+    (tmp_path / "file").write_text("x")
+    await env.upload_file(tmp_path / "file", "/file")
+    assert sum("base64 -d" in call["command"] for call in platform.commands) == 2
+
+
+async def test_relative_upload_goes_to_the_workdir(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    platform.replies = [("pwd", httpx.Response(200, json={"stdout": "/app\n", "stderr": "", "exitCode": 0}))]
+    (tmp_path / "file").write_text("x")
+    await env.upload_file(tmp_path / "file", "data/file")
+    assert any("> /app/data/file" in call["command"] for call in platform.commands)
 
 
 async def test_failed_read_reports_the_reason(tmp_path: Path) -> None:
@@ -609,12 +742,59 @@ async def test_cost_stops_when_the_sandbox_is_destroyed(tmp_path: Path, platform
     assert read_trial(tmp_path / "trial", {}, now=time.time() + 3600).sandbox_usd < 1
 
 
+def test_watch_handles_a_missing_cost_and_a_task_named_verifier(tmp_path: Path) -> None:
+    log = EventLog(tmp_path, "verifier-task__1__env")
+    log.event("sandbox_created", sandbox_id="sb", provider="modal", usd_per_second=1)
+    log.event("sandbox_destroyed", sandbox_id="sb", confirmed=True, cost_usd=None)
+    view = read_trial(tmp_path, {})
+    assert view.sandbox_usd < 1
+    assert view.stage == "agent: sandbox destroyed"
+
+
+async def test_compose_upload_creates_the_target_first(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, compose=True)
+    await env.start(force_build=False)
+    (tmp_path / "file").write_text("x")
+    await env.upload_file(tmp_path / "file", "/new/dir/file")
+    commands = [call["command"] for call in platform.commands]
+    made = next(i for i, command in enumerate(commands) if "mkdir -p /new/dir" in command)
+    copied = next(i for i, command in enumerate(commands) if "main:/new/dir/file" in command)
+    assert made < copied
+
+
+async def test_compose_cli_env_is_not_set_by_the_task(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, compose=True, persistent_env={"DOCKER_HOST": "tcp://elsewhere"})
+    await env.start(force_build=False)
+    up = next(call for call in platform.commands if "up -d" in call["command"])
+    assert up["env"]["DOCKER_HOST"] == "unix:///var/run/docker.sock"
+    assert (up["env"]["CPUS"], up["env"]["MEMORY"]) == ("2", "4096M")
+    assert up["env"]["MAIN_IMAGE_NAME"] == "org/task:1"
+
+
+async def test_extra_compose_file_still_uploads_the_environment_files(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = tmp_path / "extra.yaml"
+    extra.write_text("services: {}\n")
+    env = environment(tmp_path, extra_docker_compose=[extra])
+    (tmp_path / "environment/Dockerfile").unlink()
+    (tmp_path / "environment/data.txt").write_text("x")
+    env.task_env_config.workdir = "/work"
+    await env.start(force_build=False)
+    assert any(" cp " in call["command"] and "main:/work" in call["command"] for call in platform.commands)
+
+
+def test_fractional_cpus_are_accepted() -> None:
+    assert ComputeSDKEnvironment.resource_capabilities().fractional_cpus
+
+
 async def test_compose_file_may_name_the_main_image(tmp_path: Path, platform: FakePlatform) -> None:
     env = environment(tmp_path, compose=True, image=None)
     env.task_env_config.workdir = "/work"
     await env.start(force_build=False)
     up = next(call["command"] for call in platform.commands if "up -d" in call["command"])
     assert "docker-compose-prebuilt" not in up
+    assert up.index("docker-compose-keepalive.json") < up.index("environment/docker-compose.yaml")
     assert up.index("environment/docker-compose.yaml") < up.index("docker-compose-mounts.json")
     assert any("mkdir -p /work" in call["command"] for call in platform.commands)
 

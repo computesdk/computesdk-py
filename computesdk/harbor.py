@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import shlex
 import stat
@@ -21,7 +22,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 try:
@@ -85,8 +86,6 @@ _POLL_S = 45
 _POLL_OUTAGE_S = 600
 _POLL_RETRY_CODES = ("network_error", CommandTimeoutError.code)
 _TIMEOUT_EXIT_CODE = 124
-# Some providers report a timeout as a result instead of an error.
-_PROVIDER_TIMEOUT_TEXT = "Command timed out after"
 _ROOT_USERS = ("root", "0", "root:root", "0:0")
 _WATCH_CHUNK_BYTES = 512 * 1024
 # Every process a command starts inherits this variable, so a stopped command is found by it.
@@ -131,7 +130,12 @@ class ComputeSDKOptions(EnvironmentOptions):
         default=15, ge=0, description="Seconds between resource samples and live file copies; 0 turns both off."
     )
     watch_files: list[str] = Field(
-        default=["/logs/agent/*", "/logs/verifier/*", "/installed-agent/codex-home/sessions/*/*/*/*.jsonl"],
+        default=[
+            "/logs/agent/*",
+            "/logs/verifier/*",
+            "/installed-agent/codex-home/sessions/*/*/*/*.jsonl",
+            "/installed-agent/codex-acp-home/sessions/*/*/*/*.jsonl",
+        ],
         description="Shell patterns of files to copy into the trial's trace while they grow (comma-separated).",
     )
     label_prefix: str = Field(default="harbor", description="Sandboxes are labelled <label_prefix>:<session id>.")
@@ -158,11 +162,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
-        return EnvironmentResourceCapabilities(cpu_limit=True, memory_limit=True)
+        return EnvironmentResourceCapabilities(cpu_limit=True, memory_limit=True, fractional_cpus=True)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._compute: Compute | None = None
+        self._unsettled: list[tuple[str, str]] = []
         self._sandbox: Sandbox | None = None
         self._creating: asyncio.Task[Sandbox] | None = None
         self._stopping = False
@@ -234,6 +239,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 self._watching = asyncio.create_task(self._watch())
             if self._compose is not None:
                 await self._compose.start()
+                # Harbor skips this unless extra compose files alone made this a compose task.
+                await self._upload_environment_dir_after_start()
                 return
             if workdir := self.task_env_config.workdir:
                 self._check(await self.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/", user="root"), "create workdir")
@@ -275,15 +282,40 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 )
                 return sandbox
             except (ApiError, ClientError) as error:
-                # An unknown outcome may have left a sandbox behind; booting another would double it.
-                if isinstance(error, ClientError) and error.code != "create_failed":
-                    if error.sandbox_id is not None:
-                        self._log.event("create_unresolved", sandbox_id=error.sandbox_id, provider=provider)
-                        await self._destroy(self._compute, error.sandbox_id)
-                    raise
+                unknown = isinstance(error, ClientError) and error.code != "create_failed"
+                if isinstance(error, ClientError) and error.sandbox_id is not None:
+                    self._log.event("create_unresolved", sandbox_id=error.sandbox_id, provider=provider)
+                    await self._destroy(self._compute, error.sandbox_id)
+                elif unknown or (isinstance(error, ApiError) and "attempts" in (error.details or {})):
+                    await self._settle_failed_create(self._compute, provider, request["label"])
+                if unknown:
+                    # The create may still finish. Try elsewhere only if its lease then ends that sandbox.
+                    if provider not in _EXTENDABLE_PROVIDERS or not options.lease_sec:
+                        raise
+                    self._unsettled.append((provider, request["label"]))
                 self.logger.warning(f"ComputeSDK could not create a sandbox on {provider}: {error}")
                 last_error = error
         raise RuntimeError(f"No provider in {providers} could create the sandbox: {last_error}") from last_error
+
+    async def _settle_failed_create(self, compute: Compute, provider: str, label: str) -> None:
+        """Destroy what a failed create left behind, which its error does not always name."""
+        try:
+            listed = await compute.sandbox.list(status="active")
+        except Exception as error:
+            self.logger.warning(f"Could not check for a sandbox left by a failed create on {provider}: {error}")
+            return
+        for info in listed:
+            if info.label != label or info.provider != provider:
+                continue
+            self._log.event("create_unresolved", sandbox_id=info.id, provider=provider)
+            if info.status == "creating" and info.raw.get("placementAttempts"):
+                # The platform has no provider ID to destroy; a delete would only hide the record.
+                self.logger.warning(
+                    f"The create of ComputeSDK sandbox {info.id} failed on {provider}. If the provider did start "
+                    "it, it runs until its lifetime ends; check the provider's dashboard."
+                )
+            else:
+                await self._destroy(compute, info.id)
 
     async def stop(self, delete: bool) -> None:
         # A cancelled stop still destroys the sandbox before it reports the cancellation.
@@ -316,6 +348,9 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             sandbox, self._sandbox = self._sandbox, None
             compute, self._compute = self._compute, None
             try:
+                if compute is not None:
+                    for provider, label in self._unsettled:
+                        await self._settle_failed_create(compute, provider, label)
                 if sandbox is not None and compute is not None and delete:
                     await self._destroy(compute, sandbox.id)
                 elif sandbox is not None:
@@ -534,9 +569,19 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             try:
                 if timeout > COMMAND_TIMEOUT_LIMIT_S:
                     return await self._run_detached(command, cwd=cwd, env=env, timeout=timeout, user=user)
-                result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout)
-                if result.exit_code == _TIMEOUT_EXIT_CODE and _PROVIDER_TIMEOUT_TEXT in result.stderr:
+                started = asyncio.get_running_loop().time()
+                try:
+                    result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout)
+                except ApiError as error:
+                    # Modal can report a command that ran out of time as a failed request.
+                    if error.status >= 500 and asyncio.get_running_loop().time() - started >= timeout:
+                        raise CommandTimeoutError(str(error)) from error
+                    raise
+                if result.timed_out:
                     await self._kill_marked(marker, user)
+                if result.truncated:
+                    self._log.event("output_truncated", command=command)
+                    self.logger.warning("The platform kept only the last 1 MiB of a command's output")
             except CommandTimeoutError as error:
                 await self._kill_marked(marker, user)
                 return ExecResult(stdout="", stderr=str(error), return_code=_TIMEOUT_EXIT_CODE)
@@ -630,6 +675,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     # -- transfers --
 
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
+        target_path = await self._absolute(target_path)
         with self._log.span("upload_file", source=str(source_path), target=target_path):
             if self._compose is not None:
                 await self._compose.upload_file(source_path, target_path)
@@ -637,6 +683,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 await self._put_file(source_path, target_path)
 
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
+        target_dir = await self._absolute(target_dir)
         with self._log.span("upload_dir", source=str(source_dir), target=target_dir):
             if self._compose is not None:
                 await self._compose.upload_dir(source_dir, target_dir)
@@ -644,6 +691,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 await self._put_dir(source_dir, target_dir)
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
+        source_path = await self._absolute(source_path)
         with self._log.span("download_file", source=source_path, target=str(target_path)):
             if self._compose is not None:
                 await self._compose.download_file(source_path, target_path)
@@ -651,6 +699,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 await self._get_file(source_path, target_path)
 
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
+        source_dir = await self._absolute(source_dir)
         with self._log.span("download_dir", source=source_dir, target=str(target_dir)):
             if self._compose is not None:
                 await self._compose.download_dir(source_dir, target_dir)
@@ -734,19 +783,30 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return data
 
     async def _retry_server_error(self, call: Callable[[], Awaitable[Any]]) -> Any:
-        """Repeat a file read or write, which is safe to do twice, when the platform fails to answer it."""
+        """Repeat a transfer step, which is safe to do twice, when the platform fails to answer it."""
         for delay in (1, 4, 10):
             try:
                 return await call()
             except ApiError as error:
                 if error.status < 500:
                     raise
-                self.logger.debug(f"Retrying a file request: {error}")
+                self.logger.debug(f"Retrying a transfer step: {error}")
             await asyncio.sleep(delay)
         return await call()
 
     async def _transfer_exec(self, command: str) -> ExecResult:
-        return await self._sandbox_exec(command, shell="sh", cwd="/", timeout_sec=_TRANSFER_TIMEOUT_S)
+        result: ExecResult = await self._retry_server_error(
+            partial(self._sandbox_exec, command, shell="sh", cwd="/", timeout_sec=_TRANSFER_TIMEOUT_S)
+        )
+        return result
+
+    async def _absolute(self, path: str) -> str:
+        """Resolve a relative path against the task's workdir, where exec runs."""
+        if PurePosixPath(path).is_absolute():
+            return path
+        result = await self.exec("pwd", timeout_sec=30)
+        self._check(result, "read the working directory")
+        return str(PurePosixPath((result.stdout or "").strip()) / path)
 
     async def _remove(self, pattern: str) -> None:
         try:
@@ -772,6 +832,7 @@ class _Compose(DinDComposeOps):
     _COMPOSE_DIR = "/harbor/compose"
     _ENVIRONMENT_DIR = "/harbor/environment"
     _MOUNTS_FILE = "docker-compose-mounts.json"
+    _KEEPALIVE_FILE = "docker-compose-keepalive.json"
     _EXEC_ENV_PREFIX = "HARBOR_EXEC_ENV_"
     _DOCKERD_WAIT_S = 60
     _MAIN_WAIT_S = 60
@@ -785,6 +846,10 @@ class _Compose(DinDComposeOps):
             await self._start_docker()
         env._check(await self._host_exec(f"mkdir -p {self._COMPOSE_DIR} {self._ENVIRONMENT_DIR}"), "create directories")
         await self._stage_file_to_host(COMPOSE_PREBUILT_PATH, f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name}")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / self._KEEPALIVE_FILE
+            path.write_text(json.dumps({"services": {MAIN_SERVICE_NAME: {"command": ["sh", "-c", "sleep infinity"]}}}))
+            await self._stage_file_to_host(path, f"{self._COMPOSE_DIR}/{self._KEEPALIVE_FILE}")
         if env.environment_dir.is_dir():
             await self._stage_dir_to_host(env.environment_dir, self._ENVIRONMENT_DIR)
         for source, target in zip(env.extra_docker_compose_paths, self._extra_files(), strict=True):
@@ -809,6 +874,18 @@ class _Compose(DinDComposeOps):
         if workdir := env.task_env_config.workdir:
             make = ["exec", "-T", "-u", "root", MAIN_SERVICE_NAME, "mkdir", "-p", workdir]
             env._check(await self._compose_exec(make, timeout_sec=30), "create workdir")
+
+    async def upload_file(self, source_path: Path | str, target_path: str) -> None:
+        await self._make_dir(str(PurePosixPath(target_path).parent))
+        await super().upload_file(source_path, target_path)
+
+    async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
+        await self._make_dir(target_dir)
+        await super().upload_dir(source_dir, target_dir)
+
+    async def _make_dir(self, path: str) -> None:
+        # `docker compose cp` creates the target itself, but not its parents.
+        self._env._check(await self.main_sh(f"mkdir -p {shlex.quote(path)}"), f"create {path}")
 
     async def _start_docker(self) -> None:
         # Some providers run the image's entrypoint, which starts dockerd; others do not.
@@ -846,9 +923,8 @@ class _Compose(DinDComposeOps):
         ]
 
     def _compose_command(self, subcommand: list[str]) -> list[str]:
-        files = []
-        if self._env.task_env_config.docker_image:
-            files.append(f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name}")
+        prebuilt = self._env.task_env_config.docker_image is not None
+        files = [f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name if prebuilt else self._KEEPALIVE_FILE}"]
         if (self._env.environment_dir / COMPOSE_FILE_NAME).is_file():
             files.append(f"{self._ENVIRONMENT_DIR}/{COMPOSE_FILE_NAME}")
         # Harbor's mounts come last so a task cannot replace its log directories.
@@ -865,11 +941,16 @@ class _Compose(DinDComposeOps):
     def _compose_env(self) -> dict[str, str]:
         env = self._env
         infra = ComposeInfraEnvVars(
-            main_image_name="harbor-main",
+            # A task may name main's image by either variable, and nothing is built here.
+            main_image_name=env.task_env_config.docker_image or "harbor-main",
             context_dir=self._ENVIRONMENT_DIR,
             prebuilt_image_name=env.task_env_config.docker_image,
+            cpus=env._effective_cpus,
+            memory=None if env._effective_memory_mb is None else f"{env._effective_memory_mb}M",
         ).to_env_dict()
         infra.update(legacy_log_mount_env_vars(self._mounts(), host_value="target"))
+        # A task's Docker settings reach its container, but must not redirect this Docker CLI.
+        infra.update(DOCKER_HOST="unix:///var/run/docker.sock", DOCKER_CONTEXT="default")
         merged: dict[str, str] = merge_compose_env(user_env=env._startup_env(), infra_env=infra, logger=env.logger)
         return merged
 
