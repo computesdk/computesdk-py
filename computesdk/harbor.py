@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import stat
 import tempfile
@@ -191,7 +192,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._create_started = 0.0
         self._watched: dict[str, tuple[int, bytes]] = {}
         self._image_workdir = parse_dockerfile_workdir(self.environment_dir / DOCKERFILE_NAME)
-        self._image_user, self._image_home = _parse_dockerfile_user(self.environment_dir / DOCKERFILE_NAME)
+        self._image_user: str | None = None
+        self._image_home: str | None = None
+        if self._compose is None:  # Docker applies the image's USER itself in a compose service.
+            self._image_user, self._image_home = _parse_dockerfile_user(self.environment_dir / DOCKERFILE_NAME)
 
     @staticmethod
     def type() -> str:
@@ -1090,14 +1094,35 @@ def _parse_dockerfile_user(path: Path) -> tuple[str | None, str | None]:
     with tempfile.TemporaryDirectory() as directory:
         parser = DockerfileParser(path=directory)
         parser.content = path.read_text()
+        home = parser.envs.get("HOME")
         user: str | None = None
+        end = 0
         for instruction in parser.structure:
             if instruction["instruction"] == "FROM":
                 user = None
             elif instruction["instruction"] == "USER":
-                user = instruction["value"].strip()
-        home = parser.envs.get("HOME")
+                user, end = instruction["value"], instruction["endline"]
+        if user is not None:
+            # USER sees only the variables set above it.
+            parser.content = "".join(parser.lines[: end + 1])
+            user = _expand_variables(user, {**parser.args, **parser.envs}).strip().strip("\"'")
+            if not user or "$" in user:
+                raise ValueError(f"Cannot tell which user the image runs as: {path} does not set the variables in USER")
     return (None if user in _ROOT_USERS else user), home
+
+
+def _expand_variables(value: str, variables: Mapping[str, str]) -> str:
+    """Substitute ``$NAME``, ``${NAME}``, ``${NAME:-default}`` and ``${NAME:+other}`` like a Dockerfile does."""
+
+    def expand(match: re.Match[str]) -> str:
+        current = variables.get(match["plain"] or match["braced"], "")
+        if match["operator"] == "-":
+            return current or match["word"]
+        if match["operator"] == "+":
+            return match["word"] if current else ""
+        return current
+
+    return re.sub(r"\$(?:(?P<plain>\w+)|\{(?P<braced>\w+)(?::(?P<operator>[-+])(?P<word>[^}]*))?\})", expand, value)
 
 
 def _as_user(command: str, user: str, *, keep_home: bool) -> str:

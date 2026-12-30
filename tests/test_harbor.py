@@ -20,7 +20,7 @@ from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 import computesdk.harbor as harbor_module  # noqa: E402
 from computesdk import ApiError, ClientError, Compute  # noqa: E402
-from computesdk.harbor import ComputeSDKEnvironment  # noqa: E402
+from computesdk.harbor import ComputeSDKEnvironment, _parse_dockerfile_user  # noqa: E402
 from computesdk.harbor_watch import EventLog, read_trial  # noqa: E402
 
 
@@ -173,6 +173,28 @@ async def test_image_with_its_own_user_runs_where_root_is_available(tmp_path: Pa
     await env.exec("true", timeout_sec=5)
     assert "u=nobody" in platform.commands[-1]["command"]
     assert platform.commands[-1]["env"]["HOME"] == "/tmp"
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "user"),
+    [
+        ("FROM a\nARG NAME=agent\nUSER $NAME\n", "agent"),
+        ("ARG NAME=agent\nFROM a\nARG NAME\nUSER ${NAME}\n", "agent"),
+        ("FROM a\nARG NAME=arg\nENV NAME=agent\nUSER ${NAME}:${GROUP:-staff}\nENV NAME=later\n", "agent:staff"),
+        ('FROM a\nENV ID=1000\nUSER "$ID"\n', "1000"),
+        ("FROM a\nENV NAME=root\nUSER $NAME\n", None),
+        ("FROM a AS build\nUSER $MISSING\nFROM b\n", None),
+    ],
+)
+def test_image_user_variables_are_expanded(tmp_path: Path, dockerfile: str, user: str | None) -> None:
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    assert _parse_dockerfile_user(tmp_path / "Dockerfile")[0] == user
+
+
+def test_image_user_from_an_unknown_variable_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "Dockerfile").write_text("FROM a\nUSER $MISSING\n")
+    with pytest.raises(ValueError, match="which user"):
+        _parse_dockerfile_user(tmp_path / "Dockerfile")
 
 
 async def test_task_without_network_runs_in_an_offline_namespace(tmp_path: Path, platform: FakePlatform) -> None:
