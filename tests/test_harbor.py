@@ -136,7 +136,7 @@ async def test_start_boots_the_task_image_with_its_resources_on_own_keys(
         "credentialSource": "byok",
         "image": "org/task:1",
         "resources": {"cpus": 2, "memoryMb": 4096, "ephemeralDiskMb": 10240},
-        "timeoutMs": 900_000,
+        "timeoutMs": 1_300_000,
         "label": "harbor:trial-1",
     }
     assert platform.destroyed == ["sb"]
@@ -280,13 +280,59 @@ async def test_lease_runs_inside_the_sandbox_where_the_provider_cannot_extend(
 ) -> None:
     env = environment(tmp_path, provider_order="modal")
     await env.start(force_build=False)
-    await env._renew_lease(env._sandbox, 7)
     await env.stop(delete=True)
-    commands = [call["command"] for call in platform.commands]
     assert platform.creates[0]["timeoutMs"] == 36_000_000
-    assert any("setsid" in command and "kill -9 -1" in command for command in commands)
-    assert "echo 7 >/tmp/.computesdk-lease" in commands
+    assert "kill -9 -1" in platform.commands[0]["command"]
     assert not platform.extends
+
+
+async def test_start_fails_when_the_lease_process_does_not_run(tmp_path: Path, platform: FakePlatform) -> None:
+    platform.exit_codes["computesdk-lease"] = 1
+    env = environment(tmp_path, provider_order="modal")
+    with pytest.raises(RuntimeError, match="lease process is not running"):
+        await env.start(force_build=False)
+    assert platform.destroyed == ["sb"]
+
+
+async def test_leaving_a_sandbox_running_waits_for_a_renewal_in_flight(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path, provider_order="modal", lease_sec=1)
+    await env.start(force_build=False)
+    order: list[str] = []
+    renewing = asyncio.Event()
+
+    async def renew(sandbox: Any, renewal: int) -> None:
+        renewing.set()
+        await asyncio.sleep(0.05)
+        order.append("renewed")
+
+    async def end(sandbox: Any) -> None:
+        order.append("ended")
+
+    monkeypatch.setattr(env, "_renew_lease", renew)
+    monkeypatch.setattr(env, "_end_lease", end)
+    await renewing.wait()
+    await env.stop(delete=False)
+    assert order == ["renewed", "ended"]
+
+
+async def test_failing_to_end_a_lease_is_reported(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, provider_order="modal")
+    await env.start(force_build=False)
+    platform.exit_codes["echo off"] = 1
+    with pytest.raises(RuntimeError, match="Could not end the lease"):
+        await env.stop(delete=False)
+
+
+async def test_lease_stops_renewing_a_sandbox_that_is_gone(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, lease_sec=1)
+    env.options.lease_sec = 0.03
+    platform.extend_errors = [httpx.Response(404, json={"error": "Sandbox not found"})]
+    await env.start(force_build=False)
+    await asyncio.wait_for(env._leasing, timeout=2)
+    assert not platform.extends
+    await env.stop(delete=True)
 
 
 async def test_stop_waits_for_a_slow_destroy(

@@ -19,6 +19,7 @@ import stat
 import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -74,9 +75,12 @@ _DESTROY_WAIT_S = 120
 _FINAL_WATCH_S = 60
 # Providers that can extend a running sandbox's lifetime. On others a process in the sandbox ends it.
 _EXTENDABLE_PROVIDERS = frozenset({"daytona"})
-_LEASE_FILE = "/tmp/.computesdk-lease"
+_LEASE_FILE = "/run/computesdk-lease"
 _LEASE_CHECKS = 30
 _LEASE_RETRY_S = 30
+_LEASE_RENEW_TIMEOUT_S = 60
+# Errors that no later renewal can clear.
+_LEASE_FINAL_CODES = ("not_found", "extend_unsupported", "extend_exceeds_provider_limit")
 _POLL_S = 45
 _POLL_OUTAGE_S = 600
 _POLL_RETRY_CODES = ("network_error", CommandTimeoutError.code)
@@ -167,6 +171,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._log.hide_secrets(self._startup_env())
         self._watching: asyncio.Task[None] | None = None
         self._leasing: asyncio.Task[None] | None = None
+        self._lease_ended = asyncio.Event()
         self._create_started = 0.0
         self._watched: dict[str, tuple[int, bytes]] = {}
         self._image_workdir = parse_dockerfile_workdir(self.environment_dir / DOCKERFILE_NAME)
@@ -254,7 +259,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "cpus": self._effective_cpus,
                 "memory_mb": self._effective_memory_mb,
                 "disk_mb": self._effective_storage_mb,
-                "timeout": min(options.lease_sec or lifetime, lifetime)
+                # A create can take minutes, and the sandbox's clock may start before it answers.
+                "timeout": min(options.lease_sec + _PENDING_CREATE_WAIT_S if options.lease_sec else lifetime, lifetime)
                 if provider in _EXTENDABLE_PROVIDERS
                 else lifetime,
                 "label": f"{options.label_prefix}:{self.session_id}",
@@ -300,6 +306,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             await self._finish_background_work()
         finally:
             if self._leasing is not None:
+                self._lease_ended.set()
+                if not delete:
+                    # A renewal cut short could still reach the sandbox after its lease was ended.
+                    await asyncio.wait([self._leasing], timeout=2 * _LEASE_RENEW_TIMEOUT_S)
                 self._leasing.cancel()
                 await asyncio.gather(self._leasing, return_exceptions=True)
                 self._leasing = None
@@ -368,52 +378,49 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         extendable = sandbox.provider in _EXTENDABLE_PROVIDERS
         if extendable and not (sandbox.info.raw.get("capabilities") or {}).get("extend"):
             raise RuntimeError(f"{sandbox.provider} cannot extend this sandbox; set lease_sec=0 to run without a lease")
+        self._lease_ended.clear()
         if not extendable:
-            step = max(1, self.options.lease_sec // _LEASE_CHECKS)
-            # Counting checks instead of comparing clocks survives a clock change in the sandbox.
-            watchdog = (
-                f"last=; idle=0; while sleep {step}; do now=$(cat {_LEASE_FILE} 2>/dev/null); "
-                '[ "$now" = off ] && exit 0; '
-                'if [ "$now" = "$last" ]; then idle=$((idle+1)); else last=$now; idle=0; fi; '
-                f"if [ $((idle * {step})) -ge {self.options.lease_sec} ]; then kill -9 -1; fi; done"
-            )
-            started = await sandbox.run_command(
-                f"echo 0 >{_LEASE_FILE}; setsid sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 &", timeout=30
-            )
-            if started.exit_code != 0:
-                raise RuntimeError(f"Could not start the sandbox lease: {started.stderr}")
+            await self._renew_lease(sandbox, 0)
         self._log.event("lease_started", sandbox_id=sandbox.id, seconds=self.options.lease_sec)
         self._leasing = asyncio.create_task(self._keep_lease(sandbox))
 
     async def _keep_lease(self, sandbox: Sandbox) -> None:
+        loop = asyncio.get_running_loop()
         interval = self.options.lease_sec / 3
         delay, renewal = interval, 0
         while True:
-            await asyncio.sleep(delay)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._lease_ended.wait(), timeout=delay)
+                return
             renewal += 1
+            started = loop.time()
             try:
-                await self._renew_lease(sandbox, renewal)
-                delay = interval
+                await asyncio.wait_for(self._renew_lease(sandbox, renewal), timeout=_LEASE_RENEW_TIMEOUT_S)
+                delay = max(0.0, interval - (loop.time() - started))
             except Exception as error:
                 delay = min(interval, _LEASE_RETRY_S)
                 self._log.event("lease_error", sandbox_id=sandbox.id, error=f"{type(error).__name__}: {error}")
                 self.logger.warning(f"Could not renew the lease of ComputeSDK sandbox {sandbox.id}: {error}")
+                if isinstance(error, ApiError) and error.code in _LEASE_FINAL_CODES:
+                    return
 
     async def _renew_lease(self, sandbox: Sandbox, renewal: int) -> None:
         if sandbox.provider in _EXTENDABLE_PROVIDERS:
             age = asyncio.get_running_loop().time() - self._create_started
             await sandbox.extend(min(age + self.options.lease_sec, self.options.sandbox_timeout_sec))
             return
-        result = await sandbox.run_command(f"echo {renewal} >{_LEASE_FILE}", timeout=30)
+        result = await sandbox.run_command(_renew_watchdog_command(renewal, self.options.lease_sec), timeout=30)
         if result.exit_code != 0:
-            raise RuntimeError(result.stderr)
+            raise RuntimeError(f"The lease process is not running in the sandbox: {result.stderr}")
 
     async def _end_lease(self, sandbox: Sandbox) -> None:
         """Let a sandbox that is left running on purpose live its full lifetime."""
         if sandbox.provider in _EXTENDABLE_PROVIDERS:
             await sandbox.extend(self.options.sandbox_timeout_sec)
-        else:
-            await sandbox.run_command(f"echo off >{_LEASE_FILE}", timeout=30)
+            return
+        result = await sandbox.run_command(f"echo off >{_LEASE_FILE}", timeout=30)
+        if result.exit_code != 0:
+            raise RuntimeError(f"Could not end the lease of ComputeSDK sandbox {sandbox.id}: {result.stderr}")
 
     # -- live trace --
 
@@ -932,6 +939,32 @@ class _Compose(DinDComposeOps):
 
 def _scratch_path() -> str:
     return f"/tmp/.computesdk-{uuid.uuid4().hex}"
+
+
+def _renew_watchdog_command(renewal: int, lease_sec: int) -> str:
+    """Record a renewal, and start the process that ends the sandbox without them unless it runs.
+
+    It kills every process, which includes the sandbox's entrypoint, and Modal ends a sandbox whose
+    entrypoint exits. Each renewal restarts it, as a task may kill processes by name.
+    """
+    step = max(1, lease_sec // _LEASE_CHECKS)
+    # Uptime, unlike the date, cannot be changed by a task.
+    watchdog = (
+        f"echo $$ >{_LEASE_FILE}.pid; last=; "
+        "while :; do read -r up _ </proc/uptime; up=${up%.*}; "
+        f"now=$(cat {_LEASE_FILE} 2>/dev/null); "
+        '[ "$now" = off ] && exit 0; '
+        'if [ "$now" != "$last" ] || [ -z "$since" ]; then last=$now; since=$up; fi; '
+        f"if [ $((up - since)) -ge {lease_sec} ]; then kill -9 -1; fi; sleep {step}; done"
+    )
+    running = f"grep -q {_LEASE_FILE} /proc/$(cat {_LEASE_FILE}.pid 2>/dev/null)/cmdline 2>/dev/null"
+    return (
+        '[ "$(id -u)" = 0 ] || { echo "needs root" >&2; exit 1; }; mkdir -p /run; '
+        f'[ "$(cat {_LEASE_FILE} 2>/dev/null)" = off ] && exit 0; '
+        f"echo {renewal} >{_LEASE_FILE} || exit 1; {running} && exit 0; "
+        f"setsid sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 & "
+        f"for i in 1 2 3 4 5; do {running} && exit 0; sleep 1; done; exit 1"
+    )
 
 
 def _as_user(command: str, user: str, *, keep_home: bool) -> str:
