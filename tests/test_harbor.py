@@ -38,6 +38,8 @@ class FakePlatform:
         self.replies: list[tuple[str, httpx.Response]] = []
         self.files: dict[str, str] = {}
         self.statuses: list[str] = []
+        self.extends: list[int] = []
+        self.extend_errors: list[httpx.Response] = []
         self.file_errors: list[httpx.Response] = []
         self.cost: dict[str, float] = {"costUsd": 0.25}
 
@@ -59,6 +61,7 @@ class FakePlatform:
                         "status": "running",
                         "provider": body["provider"],
                         "placement": {"rateUsd": {"perSecond": 0.01}},
+                        "capabilities": {"extend": body["provider"] == "daytona"},
                     }
                 },
             )
@@ -68,6 +71,11 @@ class FakePlatform:
         if request.method == "DELETE" and path == "/sb":
             self.destroyed.append("sb")
             return httpx.Response(200, json={})
+        if path == "/sb/extend":
+            if self.extend_errors:
+                return self.extend_errors.pop()
+            self.extends.append(body["timeoutMs"])
+            return httpx.Response(200, json={"sandbox": {"id": "sb", "status": "running", "provider": "daytona"}})
         if path == "/sb/files" and request.method == "GET":
             return httpx.Response(200, json={"type": "file", "content": self.files[request.url.params["path"]]})
         if path == "/sb/files" and self.file_errors:
@@ -128,7 +136,7 @@ async def test_start_boots_the_task_image_with_its_resources_on_own_keys(
         "credentialSource": "byok",
         "image": "org/task:1",
         "resources": {"cpus": 2, "memoryMb": 4096, "ephemeralDiskMb": 10240},
-        "timeoutMs": 36_000_000,
+        "timeoutMs": 900_000,
         "label": "harbor:trial-1",
     }
     assert platform.destroyed == ["sb"]
@@ -230,6 +238,55 @@ async def test_cancelled_stop_still_destroys_the_sandbox(
     with pytest.raises(asyncio.CancelledError):
         await stopping
     assert platform.destroyed == ["sb"]
+
+
+async def test_lease_is_renewed_after_an_error_until_the_sandbox_stops(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harbor_module, "_LEASE_RETRY_S", 0.01)
+    platform.extend_errors = [httpx.Response(502, json={"error": "upstream"})]
+    env = environment(tmp_path, lease_sec=1)
+    env.options.lease_sec = 0.03
+    await env.start(force_build=False)
+    while len(platform.extends) < 3:
+        await asyncio.sleep(0.005)
+    await env.stop(delete=True)
+    renewed = len(platform.extends)
+    await asyncio.sleep(0.05)
+    assert len(platform.extends) == renewed
+    assert platform.extends == sorted(platform.extends)
+    assert "lease_error" in (tmp_path / "trial/computesdk/events.jsonl").read_text()
+
+
+async def test_lease_never_outlives_the_sandbox_timeout(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, sandbox_timeout_sec=1000)
+    await env.start(force_build=False)
+    env._create_started -= 5000
+    await env._renew_lease(env._sandbox, 1)
+    assert platform.extends == [1_000_000]
+    await env.stop(delete=True)
+
+
+async def test_sandbox_left_running_gets_its_full_lifetime(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    await env.stop(delete=False)
+    assert platform.extends == [36_000_000]
+    assert not platform.destroyed
+
+
+async def test_lease_runs_inside_the_sandbox_where_the_provider_cannot_extend(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, provider_order="modal")
+    await env.start(force_build=False)
+    await env._renew_lease(env._sandbox, 7)
+    await env.stop(delete=True)
+    commands = [call["command"] for call in platform.commands]
+    assert platform.creates[0]["timeoutMs"] == 36_000_000
+    assert any("setsid" in command and "kill -9 -1" in command for command in commands)
+    assert "echo 7 >/tmp/.computesdk-lease" in commands
+    assert not platform.extends
 
 
 async def test_stop_waits_for_a_slow_destroy(

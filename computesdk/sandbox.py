@@ -381,6 +381,18 @@ class Sandbox:
         self.info = SandboxInfo.from_api(data["sandbox"])
         return self.info
 
+    async def extend(self, timeout: float) -> SandboxInfo:
+        """Set the sandbox's lifetime to ``timeout`` seconds counted from its creation.
+
+        A shorter lifetime than the current one changes nothing. Raises ``ApiError`` with code
+        ``extend_unsupported`` where the provider can't extend a running sandbox.
+        """
+        data = await self._client.post(
+            f"{SANDBOXES}/{self.id}/extend", {"timeoutMs": int(timeout * 1000)}, idempotent=True
+        )
+        self.info = SandboxInfo.from_api(data["sandbox"])
+        return self.info
+
     async def destroy(self) -> None:
         """Destroy the sandbox. Destroying an already-destroyed sandbox is a no-op."""
         try:

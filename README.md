@@ -60,6 +60,7 @@ await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeou
 | `filesystem.read_file / write_file / mkdir / readdir / exists / remove` | Text file operations on absolute paths. |
 | `get_url(port)` | Preview URL for a port. |
 | `refresh()` / `destroy()` | Re-read status; destroy (repeat calls are no-ops). |
+| `extend(timeout)` | Set the lifetime, in seconds since creation, on providers that can extend a running sandbox. |
 
 `compute.sandbox.get(id)`, `compute.sandbox.list()` and `compute.sandbox.destroy(id)` manage existing sandboxes. Errors are `ApiError` (with `status`, `code`, `retryable`), `SandboxNotFoundError`, `ClientError` and `CommandTimeoutError`, all subclasses of `ComputeError`.
 
@@ -165,7 +166,9 @@ harbor run -d terminal-bench/terminal-bench@v4.1.0 -a codex -m openai/gpt-6-luna
     -e computesdk.harbor:ComputeSDKEnvironment --ek provider_order=daytona,modal
 ```
 
-Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
+Each sandbox boots the task's prebuilt `docker_image` on your own provider account (BYOK), trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). Other `--ek` options: `sandbox_timeout_sec` (default 36000), `lease_sec`, `label_prefix`, `credential_source` and `dind_image`. GPUs, network restrictions and SSH aren't supported.
+
+If the machine running Harbor dies, its sandboxes end by themselves about `lease_sec` (default 900) after its last renewal. On Daytona the sandbox gets a short lifetime that the adapter keeps extending. Other providers can't extend one, so a small process inside the sandbox ends it instead; the platform may list it as running until `sandbox_timeout_sec`. A run also loses its sandboxes if it can't reach the platform for that long.
 
 Every trial keeps a trace in `<trial>/computesdk/`: `events.jsonl` has each sandbox create and destroy, command, transfer and resource sample (known secret values are removed), and `live/` has the agent's and grader's files, copied while they grow; the last few seconds may be missing there, but Harbor's own copy under `<trial>/agent` is complete. Follow a job's stages, tokens and spend with:
 

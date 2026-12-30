@@ -72,6 +72,11 @@ _INLINE_COMMAND_LIMIT_BYTES = COMMAND_LENGTH_LIMIT_BYTES - 8192
 _PENDING_CREATE_WAIT_S = 400
 _DESTROY_WAIT_S = 120
 _FINAL_WATCH_S = 60
+# Providers that can extend a running sandbox's lifetime. On others a process in the sandbox ends it.
+_EXTENDABLE_PROVIDERS = frozenset({"daytona"})
+_LEASE_FILE = "/tmp/.computesdk-lease"
+_LEASE_CHECKS = 30
+_LEASE_RETRY_S = 30
 _POLL_S = 45
 _POLL_OUTAGE_S = 600
 _POLL_RETRY_CODES = ("network_error", CommandTimeoutError.code)
@@ -109,7 +114,13 @@ class ComputeSDKOptions(EnvironmentOptions):
         default="byok", description="Whose provider account to use. Custom images need byok."
     )
     sandbox_timeout_sec: int = Field(
-        default=36_000, gt=0, description="Sandbox lifetime. A leaked sandbox is destroyed by the platform after this."
+        default=36_000, gt=0, description="Longest a sandbox may live. The platform destroys it after this."
+    )
+    lease_sec: int = Field(
+        default=900,
+        ge=0,
+        description="A sandbox ends this long after its controller last answered, so one whose controller "
+        "died does not run on; 0 turns this off.",
     )
     dind_image: str = Field(default="docker:28.3.3-dind", description="Image that hosts Docker Compose tasks.")
     watch_interval_sec: float = Field(
@@ -155,6 +166,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._log = EventLog(self.trial_paths.trial_dir, self.session_id)
         self._log.hide_secrets(self._startup_env())
         self._watching: asyncio.Task[None] | None = None
+        self._leasing: asyncio.Task[None] | None = None
+        self._create_started = 0.0
         self._watched: dict[str, tuple[int, bytes]] = {}
         self._image_workdir = parse_dockerfile_workdir(self.environment_dir / DOCKERFILE_NAME)
 
@@ -210,6 +223,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._creating = None
         self.logger.debug(f"ComputeSDK sandbox {self._sandbox.id} is running on {self._sandbox.provider}")
         try:
+            if self.options.lease_sec:
+                await self._start_lease(self._sandbox)
             if self.options.watch_interval_sec:
                 self._watching = asyncio.create_task(self._watch())
             if self._compose is not None:
@@ -229,6 +244,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         options = self.options
         providers = options.compose_provider_order if self._compose is not None else options.provider_order
         last_error: Exception | None = None
+        lifetime = options.sandbox_timeout_sec
         for provider in providers:
             if self._stopping:
                 raise RuntimeError("The environment was stopped before a sandbox was created")
@@ -238,9 +254,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "cpus": self._effective_cpus,
                 "memory_mb": self._effective_memory_mb,
                 "disk_mb": self._effective_storage_mb,
-                "timeout": options.sandbox_timeout_sec,
+                "timeout": min(options.lease_sec or lifetime, lifetime)
+                if provider in _EXTENDABLE_PROVIDERS
+                else lifetime,
                 "label": f"{options.label_prefix}:{self.session_id}",
             }
+            self._create_started = asyncio.get_running_loop().time()
             try:
                 with self._log.span("create", **request):
                     sandbox = await self._compute.sandbox.create(credential_source=options.credential_source, **request)
@@ -280,6 +299,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         try:
             await self._finish_background_work()
         finally:
+            if self._leasing is not None:
+                self._leasing.cancel()
+                await asyncio.gather(self._leasing, return_exceptions=True)
+                self._leasing = None
             sandbox, self._sandbox = self._sandbox, None
             compute, self._compute = self._compute, None
             try:
@@ -287,6 +310,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                     await self._destroy(compute, sandbox.id)
                 elif sandbox is not None:
                     self.logger.info(f"Leaving ComputeSDK sandbox {sandbox.id} running")
+                    if self.options.lease_sec:
+                        await self._end_lease(sandbox)
             finally:
                 if compute is not None:
                     await compute.aclose()
@@ -332,6 +357,63 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             self.logger.error(
                 f"Could not confirm that ComputeSDK sandbox {sandbox_id} is destroyed: {failure or status}"
             )
+
+    # -- lease --
+
+    async def _start_lease(self, sandbox: Sandbox) -> None:
+        """Keep the sandbox alive only while this process renews it.
+
+        Nothing on a dead machine can clean up, so the sandbox must end without being told to.
+        """
+        extendable = sandbox.provider in _EXTENDABLE_PROVIDERS
+        if extendable and not (sandbox.info.raw.get("capabilities") or {}).get("extend"):
+            raise RuntimeError(f"{sandbox.provider} cannot extend this sandbox; set lease_sec=0 to run without a lease")
+        if not extendable:
+            step = max(1, self.options.lease_sec // _LEASE_CHECKS)
+            # Counting checks instead of comparing clocks survives a clock change in the sandbox.
+            watchdog = (
+                f"last=; idle=0; while sleep {step}; do now=$(cat {_LEASE_FILE} 2>/dev/null); "
+                '[ "$now" = off ] && exit 0; '
+                'if [ "$now" = "$last" ]; then idle=$((idle+1)); else last=$now; idle=0; fi; '
+                f"if [ $((idle * {step})) -ge {self.options.lease_sec} ]; then kill -9 -1; fi; done"
+            )
+            started = await sandbox.run_command(
+                f"echo 0 >{_LEASE_FILE}; setsid sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 &", timeout=30
+            )
+            if started.exit_code != 0:
+                raise RuntimeError(f"Could not start the sandbox lease: {started.stderr}")
+        self._log.event("lease_started", sandbox_id=sandbox.id, seconds=self.options.lease_sec)
+        self._leasing = asyncio.create_task(self._keep_lease(sandbox))
+
+    async def _keep_lease(self, sandbox: Sandbox) -> None:
+        interval = self.options.lease_sec / 3
+        delay, renewal = interval, 0
+        while True:
+            await asyncio.sleep(delay)
+            renewal += 1
+            try:
+                await self._renew_lease(sandbox, renewal)
+                delay = interval
+            except Exception as error:
+                delay = min(interval, _LEASE_RETRY_S)
+                self._log.event("lease_error", sandbox_id=sandbox.id, error=f"{type(error).__name__}: {error}")
+                self.logger.warning(f"Could not renew the lease of ComputeSDK sandbox {sandbox.id}: {error}")
+
+    async def _renew_lease(self, sandbox: Sandbox, renewal: int) -> None:
+        if sandbox.provider in _EXTENDABLE_PROVIDERS:
+            age = asyncio.get_running_loop().time() - self._create_started
+            await sandbox.extend(min(age + self.options.lease_sec, self.options.sandbox_timeout_sec))
+            return
+        result = await sandbox.run_command(f"echo {renewal} >{_LEASE_FILE}", timeout=30)
+        if result.exit_code != 0:
+            raise RuntimeError(result.stderr)
+
+    async def _end_lease(self, sandbox: Sandbox) -> None:
+        """Let a sandbox that is left running on purpose live its full lifetime."""
+        if sandbox.provider in _EXTENDABLE_PROVIDERS:
+            await sandbox.extend(self.options.sandbox_timeout_sec)
+        else:
+            await sandbox.run_command(f"echo off >{_LEASE_FILE}", timeout=30)
 
     # -- live trace --
 
