@@ -155,6 +155,26 @@ async def test_start_falls_back_to_the_next_provider(tmp_path: Path, platform: F
     assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
 
 
+async def test_image_with_its_own_user_runs_where_root_is_available(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    dockerfile = "FROM a AS build\nUSER builder\nFROM scratch\nENV HOME=/tmp\nUSER root\nUSER nobody\n"
+    (tmp_path / "environment/Dockerfile").write_text(dockerfile)
+    env = type(env)(
+        environment_dir=env.environment_dir,
+        environment_name="task",
+        session_id="trial-1",
+        trial_paths=env.trial_paths,
+        task_env_config=env.task_env_config,
+    )
+    await env.start(force_build=False)
+    assert [create["provider"] for create in platform.creates] == ["modal"]
+    await env.exec("true", timeout_sec=5, user="root")
+    assert "setpriv" not in platform.commands[-1]["command"]
+    await env.exec("true", timeout_sec=5)
+    assert "u=nobody" in platform.commands[-1]["command"]
+    assert platform.commands[-1]["env"]["HOME"] == "/tmp"
+
+
 async def test_unresolved_create_is_replayed_then_tried_elsewhere(
     tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
 ) -> None:

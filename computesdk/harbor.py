@@ -76,6 +76,8 @@ _DESTROY_WAIT_S = 120
 _FINAL_WATCH_S = 60
 # Providers that can extend a running sandbox's lifetime. On others a process in the sandbox ends it.
 _EXTENDABLE_PROVIDERS = frozenset({"daytona"})
+# Providers that run every command as the image's USER and offer no way to become root.
+_IMAGE_USER_PROVIDERS = frozenset({"daytona"})
 _LEASE_FILE = "/run/computesdk-lease"
 _LEASE_CHECKS = 30
 _LEASE_RETRY_S = 30
@@ -180,6 +182,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._create_started = 0.0
         self._watched: dict[str, tuple[int, bytes]] = {}
         self._image_workdir = parse_dockerfile_workdir(self.environment_dir / DOCKERFILE_NAME)
+        self._image_user, self._image_home = _parse_dockerfile_user(self.environment_dir / DOCKERFILE_NAME)
 
     @staticmethod
     def type() -> str:
@@ -255,6 +258,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._compute = Compute()
         options = self.options
         providers = options.compose_provider_order if self._compose is not None else options.provider_order
+        if self._compose is None and self._image_user is not None:
+            # Harbor sets up the sandbox as root, whatever user the image declares.
+            allowed = [provider for provider in providers if provider not in _IMAGE_USER_PROVIDERS]
+            if not allowed:
+                raise RuntimeError(f"The image runs as {self._image_user}, and {providers} cannot run commands as root")
+            providers = allowed
         last_error: Exception | None = None
         lifetime = options.sandbox_timeout_sec
         for provider in providers:
@@ -527,6 +536,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             return await self._compose.exec(
                 command, cwd=cwd or self.task_env_config.workdir, env=env, timeout_sec=timeout_sec, user=user
             )
+        if user is None and self._image_user is not None:
+            user = self._image_user
+            if self._image_home is not None:
+                env = {"HOME": self._image_home, **(env or {})}
         cwd = effective_exec_cwd(cwd, self.task_env_config.workdir, self._image_workdir)
         with self._exec_span(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user) as span:
             result = await self._sandbox_exec(
@@ -1046,6 +1059,25 @@ def _renew_watchdog_command(renewal: int, lease_sec: int) -> str:
         f"setsid sh -c {shlex.quote(watchdog)} </dev/null >/dev/null 2>&1 & "
         f"for i in 1 2 3 4 5; do {running} && exit 0; sleep 1; done; exit 1"
     )
+
+
+def _parse_dockerfile_user(path: Path) -> tuple[str | None, str | None]:
+    """Return the final stage's USER, or None for root, and the HOME it sets."""
+    if not path.is_file():
+        return None, None
+    from dockerfile_parse import DockerfileParser
+
+    with tempfile.TemporaryDirectory() as directory:
+        parser = DockerfileParser(path=directory)
+        parser.content = path.read_text()
+        user: str | None = None
+        for instruction in parser.structure:
+            if instruction["instruction"] == "FROM":
+                user = None
+            elif instruction["instruction"] == "USER":
+                user = instruction["value"].strip()
+        home = parser.envs.get("HOME")
+    return (None if user in _ROOT_USERS else user), home
 
 
 def _as_user(command: str, user: str, *, keep_home: bool) -> str:
