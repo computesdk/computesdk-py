@@ -15,9 +15,11 @@ import asyncio
 import base64
 import os
 import shlex
+import stat
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -59,19 +61,27 @@ except ImportError as exc:  # pragma: no cover
 from pydantic import Field, field_validator
 
 from .compute import Compute
-from .exceptions import ApiError, ClientError, SandboxNotFoundError
+from .exceptions import ApiError, ClientError, CommandTimeoutError, SandboxNotFoundError
 from .harbor_watch import EventLog
 from .sandbox import COMMAND_LENGTH_LIMIT_BYTES, COMMAND_TIMEOUT_LIMIT_S, Sandbox
 
 _B64_CHUNK_CHARS = 4 * 1024 * 1024
 _TRANSFER_TIMEOUT_S = 600
-# Leaves room for the `bash -c '...'` wrapper around a command.
-_INLINE_COMMAND_LIMIT_BYTES = COMMAND_LENGTH_LIMIT_BYTES - 1024
+# Leaves room for the user switch and the background wrapper around a command.
+_INLINE_COMMAND_LIMIT_BYTES = COMMAND_LENGTH_LIMIT_BYTES - 8192
 _PENDING_CREATE_WAIT_S = 400
+_DESTROY_WAIT_S = 120
+_FINAL_WATCH_S = 60
 _POLL_S = 45
 _POLL_OUTAGE_S = 600
+_POLL_RETRY_CODES = ("network_error", CommandTimeoutError.code)
 _TIMEOUT_EXIT_CODE = 124
+# Some providers report a timeout as a result instead of an error.
+_PROVIDER_TIMEOUT_TEXT = "Command timed out after"
+_ROOT_USERS = ("root", "0", "root:root", "0:0")
 _WATCH_CHUNK_BYTES = 512 * 1024
+# Every process a command starts inherits this variable, so a stopped command is found by it.
+_EXEC_ID_VAR = "HARBOR_EXEC_ID"
 # Load, CPU time, memory, disk and running programs, from files every Linux image has.
 _SAMPLE_COMMAND = (
     "echo load $(cat /proc/loadavg); "
@@ -140,11 +150,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._compute: Compute | None = None
         self._sandbox: Sandbox | None = None
         self._creating: asyncio.Task[Sandbox] | None = None
+        self._stopping = False
         self._compose = _Compose(self) if self._uses_compose else None
         self._log = EventLog(self.trial_paths.trial_dir, self.session_id)
         self._log.hide_secrets(self._startup_env())
         self._watching: asyncio.Task[None] | None = None
-        self._watched: dict[str, int] = {}
+        self._watched: dict[str, tuple[int, bytes]] = {}
         self._image_workdir = parse_dockerfile_workdir(self.environment_dir / DOCKERFILE_NAME)
 
     @staticmethod
@@ -165,7 +176,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             docker_image=self.task_env_config.docker_image,
             extra_docker_compose_paths=self.extra_docker_compose_paths,
         )
-        if not self.task_env_config.docker_image:
+        # A compose file can name the main service's image itself.
+        if not self.task_env_config.docker_image and not self._uses_compose:
             raise ValueError(
                 "ComputeSDK runs prebuilt images only. Set [environment].docker_image in task.toml "
                 "to an image the provider can pull."
@@ -188,8 +200,13 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             self.logger.warning("ComputeSDK runs prebuilt images; ignoring force_build.")
         # Harbor cancels start() when it takes too long. The create keeps going so stop() can
         # destroy the sandbox instead of leaking it.
+        self._stopping = False
         self._creating = asyncio.create_task(self._create_sandbox())
-        self._sandbox = await asyncio.shield(self._creating)
+        try:
+            self._sandbox = await asyncio.shield(self._creating)
+        except asyncio.CancelledError:
+            self._stopping = True
+            raise
         self._creating = None
         self.logger.debug(f"ComputeSDK sandbox {self._sandbox.id} is running on {self._sandbox.provider}")
         try:
@@ -200,7 +217,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 return
             if workdir := self.task_env_config.workdir:
                 self._check(await self.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/", user="root"), "create workdir")
-            await self.ensure_dirs(self._mount_targets(writable_only=True))
+            if created := await self.ensure_dirs(self._mount_targets(writable_only=True)):
+                self._check(created, "create mount directories")
             await self._upload_environment_dir_after_start()
         except BaseException:
             await self.stop(delete=True)
@@ -212,6 +230,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         providers = options.compose_provider_order if self._compose is not None else options.provider_order
         last_error: Exception | None = None
         for provider in providers:
+            if self._stopping:
+                raise RuntimeError("The environment was stopped before a sandbox was created")
             request: dict[str, Any] = {
                 "provider": provider,
                 "image": options.dind_image if self._compose is not None else self.task_env_config.docker_image,
@@ -232,12 +252,46 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             except (ApiError, ClientError) as error:
                 # An unknown outcome may have left a sandbox behind; booting another would double it.
                 if isinstance(error, ClientError) and error.code != "create_failed":
+                    if error.sandbox_id is not None:
+                        self._log.event("create_unresolved", sandbox_id=error.sandbox_id, provider=provider)
+                        await self._destroy(self._compute, error.sandbox_id)
                     raise
                 self.logger.warning(f"ComputeSDK could not create a sandbox on {provider}: {error}")
                 last_error = error
         raise RuntimeError(f"No provider in {providers} could create the sandbox: {last_error}") from last_error
 
     async def stop(self, delete: bool) -> None:
+        # A cancelled stop still destroys the sandbox before it reports the cancellation.
+        self._stopping = True
+        stopping = asyncio.create_task(self._stop(delete))
+        cancelled: asyncio.CancelledError | None = None
+        while not stopping.done():
+            try:
+                await asyncio.shield(stopping)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except Exception:
+                break
+        if cancelled is not None:
+            raise cancelled
+        stopping.result()
+
+    async def _stop(self, delete: bool) -> None:
+        try:
+            await self._finish_background_work()
+        finally:
+            sandbox, self._sandbox = self._sandbox, None
+            compute, self._compute = self._compute, None
+            try:
+                if sandbox is not None and compute is not None and delete:
+                    await self._destroy(compute, sandbox.id)
+                elif sandbox is not None:
+                    self.logger.info(f"Leaving ComputeSDK sandbox {sandbox.id} running")
+            finally:
+                if compute is not None:
+                    await compute.aclose()
+
+    async def _finish_background_work(self) -> None:
         if self._creating is not None:
             creating, self._creating = self._creating, None
             try:
@@ -248,37 +302,35 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             self._watching.cancel()
             await asyncio.gather(self._watching, return_exceptions=True)
             self._watching = None
-            await self._watch_once()
-        sandbox, self._sandbox = self._sandbox, None
-        try:
-            if sandbox is not None and delete:
-                await self._destroy(sandbox)
-            elif sandbox is not None:
-                self.logger.info(f"Leaving ComputeSDK sandbox {sandbox.id} running")
-        finally:
-            compute, self._compute = self._compute, None
-            if compute is not None:
-                await compute.aclose()
-
-    async def _destroy(self, sandbox: Sandbox) -> None:
-        status, cost, failure = None, None, None
-        for attempt in range(3):
             try:
-                await sandbox.destroy()
-                info = await sandbox.refresh()
+                await asyncio.wait_for(self._watch_once(), timeout=_FINAL_WATCH_S)
+            except asyncio.TimeoutError:
+                self._log.event("watch_error", error=f"The last trace copy took over {_FINAL_WATCH_S}s")
+
+    async def _destroy(self, compute: Compute, sandbox_id: str) -> None:
+        """Destroy a sandbox and wait for the platform to report it gone, which can take minutes."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DESTROY_WAIT_S
+        status, cost, failure, delay = None, None, None, 1.0
+        while True:
+            try:
+                failure = None
+                await compute.sandbox.destroy(sandbox_id)
+                info = (await compute.sandbox.get(sandbox_id)).info
                 status, cost = info.status, info.cost_usd
             except SandboxNotFoundError:
                 status = "destroyed"
             except Exception as error:
                 failure = error
-            if status == "destroyed":
+            if status == "destroyed" or loop.time() + delay > deadline:
                 break
-            await asyncio.sleep(2 * (attempt + 1))
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 10)
         confirmed = status == "destroyed"
-        self._log.event("sandbox_destroyed", sandbox_id=sandbox.id, confirmed=confirmed, status=status, cost_usd=cost)
+        self._log.event("sandbox_destroyed", sandbox_id=sandbox_id, confirmed=confirmed, status=status, cost_usd=cost)
         if not confirmed:
             self.logger.error(
-                f"Could not confirm that ComputeSDK sandbox {sandbox.id} is destroyed: {failure or status}"
+                f"Could not confirm that ComputeSDK sandbox {sandbox_id} is destroyed: {failure or status}"
             )
 
     # -- live trace --
@@ -309,12 +361,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     async def _copy_growth(self, sizes: dict[str, int]) -> None:
         root = self._log.directory / "live" / self.session_id
         for path, size in sizes.items():
-            seen = self._watched.get(path, 0)
+            seen, held = self._watched.get(path, (0, b""))
             target = root / path.lstrip("/")
             if ".." in target.parts:
                 continue
             if size < seen:  # rewritten from the start
-                seen = 0
+                seen, held = 0, b""
                 target.unlink(missing_ok=True)
             while seen < size:
                 part = await self._container_sh(
@@ -323,11 +375,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 data = base64.b64decode(part.stdout or "")
                 if not data:
                     break
+                text, held = self._log.redact_stream(held + data)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("ab") as file:
-                    file.write(data)
+                    file.write(text)
                 seen += len(data)
-            self._watched[path] = seen
+                self._watched[path] = seen, held
 
     async def _container_sh(self, command: str) -> ExecResult:
         if self._compose is not None:
@@ -374,29 +427,46 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     ) -> ExecResult:
         """Run ``command`` in the sandbox itself, which for compose tasks is the Docker host."""
         sandbox = self._require_sandbox()
+        marker = uuid.uuid4().hex
+        env = {**(env or {}), _EXEC_ID_VAR: marker}
         script = None
-        if len(shlex.quote(shlex.quote(command)).encode()) > _INLINE_COMMAND_LIMIT_BYTES:
-            script = _scratch_path()
-            await sandbox.filesystem.write_file(script, command)
-            command = f"{shell} {script}"
-        else:
-            command = f"{shell} -c {shlex.quote(command)}"
-        if user is not None and str(user) not in ("root", "0"):
-            name = f'"$(getent passwd {user} | cut -d: -f1)"' if str(user).isdigit() else shlex.quote(str(user))
-            command = f"su {name} -s /bin/bash -c {shlex.quote(command)}"
         # Harbor means "no limit" by no timeout, so the sandbox lifetime is the only bound.
         timeout = float(timeout_sec) if timeout_sec else float(self.options.sandbox_timeout_sec)
         try:
-            if timeout > COMMAND_TIMEOUT_LIMIT_S:
-                return await self._run_detached(command, cwd=cwd, env=env, timeout=timeout)
-            result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout)
+            if len(shlex.quote(shlex.quote(command)).encode()) > _INLINE_COMMAND_LIMIT_BYTES:
+                script = _scratch_path()
+                await sandbox.filesystem.write_file(script, command)
+                await sandbox.run_command(f"chmod 644 {script}", timeout=30)
+                command = f"{shell} {script}"
+            else:
+                command = f"{shell} -c {shlex.quote(command)}"
+            if user is not None and str(user) not in _ROOT_USERS:
+                command = _as_user(command, str(user), keep_home="HOME" in env)
+            try:
+                if timeout > COMMAND_TIMEOUT_LIMIT_S:
+                    return await self._run_detached(command, cwd=cwd, env=env, timeout=timeout, user=user)
+                result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout)
+                if result.exit_code == _TIMEOUT_EXIT_CODE and _PROVIDER_TIMEOUT_TEXT in result.stderr:
+                    await self._kill_marked(marker, user)
+            except CommandTimeoutError as error:
+                await self._kill_marked(marker, user)
+                return ExecResult(stdout="", stderr=str(error), return_code=_TIMEOUT_EXIT_CODE)
+            except BaseException:
+                await self._kill_marked(marker, user)
+                raise
         finally:
             if script is not None:
                 await self._remove(script)
         return ExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
 
     async def _run_detached(
-        self, command: str, *, cwd: str | None, env: Mapping[str, str] | None, timeout: float
+        self,
+        command: str,
+        *,
+        cwd: str | None,
+        env: Mapping[str, str],
+        timeout: float,
+        user: str | int | None,
     ) -> ExecResult:
         """Run a command longer than the platform's limit in the background and poll for its exit.
 
@@ -405,9 +475,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         dropped request.
         """
         sandbox = self._require_sandbox()
+        marker = env[_EXEC_ID_VAR]
         run = _scratch_path()
-        wrapped = f"{command} >{run}.out 2>{run}.err; echo $? >{run}.tmp; mv {run}.tmp {run}.exit"
-        launch = f"setsid sh -c {shlex.quote(wrapped)} </dev/null >/dev/null 2>&1 & echo $! >{run}.pid"
+        wrapped = f"({command}) >{run}.out 2>{run}.err; echo $? >{run}.tmp; mv {run}.tmp {run}.exit"
+        launch = f"setsid sh -c {shlex.quote(wrapped)} </dev/null >/dev/null 2>&1 &"
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         finished = False
@@ -424,8 +495,11 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                         f"cat {run}.exit 2>/dev/null || true",
                         timeout=_POLL_S + 30,
                     )
-                except (ApiError, ClientError) as error:
-                    transient = error.retryable if isinstance(error, ApiError) else error.code == "network_error"
+                except (ApiError, ClientError, CommandTimeoutError) as error:
+                    transient = error.retryable if isinstance(error, ApiError) else error.code in _POLL_RETRY_CODES
+                    if loop.time() >= deadline:
+                        exit_code = _TIMEOUT_EXIT_CODE
+                        break
                     if not transient or loop.time() - last_answer > _POLL_OUTAGE_S:
                         raise
                     self.logger.debug(f"Retrying a failed poll: {error}")
@@ -438,23 +512,31 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                     exit_code = _TIMEOUT_EXIT_CODE
                     break
             if not finished:
-                await self._kill_detached(run)
+                await self._kill_marked(marker, user)
             stdout = (await self._read_bytes(f"{run}.out")).decode(errors="replace")
             stderr = (await self._read_bytes(f"{run}.err")).decode(errors="replace")
             return ExecResult(stdout=stdout, stderr=stderr, return_code=exit_code)
-        except BaseException:
-            if not finished:
-                await self._kill_detached(run)
-            raise
         finally:
             await self._remove(f"{run}.*")
 
-    async def _kill_detached(self, run: str) -> None:
-        """Kill a detached command's process group; ``setsid`` made its pid the group id."""
-        try:
-            await self._require_sandbox().run_command(f"kill -9 -- -$(cat {run}.pid)", timeout=30)
-        except Exception as error:
-            self.logger.debug(f"Could not stop a detached command: {error}")
+    async def _kill_marked(self, marker: str, user: str | int | None) -> None:
+        """Kill every process of a stopped command, also those that left its session or container."""
+        find = f"grep -l {_EXEC_ID_VAR}={marker} /proc/[0-9]*/environ 2>/dev/null"
+        kill = (
+            f'for i in 1 2 3 4 5; do found=$({find}); [ -z "$found" ] && exit 0; '
+            'for f in $found; do pid=${f#/proc/}; kill -9 "${pid%/environ}" 2>/dev/null; done; sleep 0.2; done; exit 1'
+        )
+        commands = [kill]
+        if user is not None and str(user) not in _ROOT_USERS:
+            # Without CAP_SYS_PTRACE, root cannot read another user's process environment.
+            commands.append(_as_user(f"sh -c {shlex.quote(kill)}", str(user), keep_home=True))
+        for command in commands:
+            try:
+                result = await self._require_sandbox().run_command(command, timeout=30)
+                if result.exit_code != 0:
+                    self.logger.warning(f"A stopped command is still running: {result.stderr}")
+            except Exception as error:
+                self.logger.warning(f"Could not stop a command: {error}")
 
     # -- transfers --
 
@@ -487,11 +569,14 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 await self._get_dir(source_dir, target_dir)
 
     async def _put_file(self, source_path: Path | str, target_path: str) -> None:
-        await self._write_bytes(await asyncio.to_thread(Path(source_path).read_bytes), target_path)
+        source = Path(source_path)
+        await self._write_bytes(await asyncio.to_thread(source.read_bytes), target_path)
+        if source.stat().st_mode & stat.S_IXUSR:
+            self._check(await self._transfer_exec(f"chmod a+x {shlex.quote(target_path)}"), f"chmod {target_path}")
 
     async def _put_dir(self, source_dir: Path | str, target_dir: str) -> None:
         archive = _scratch_path()
-        buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True)
+        buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True, include_root=False)
         try:
             await self._write_bytes(buffer.getvalue(), archive)
             unpack = remote_unpack_command(archive, target_dir, no_same_owner=True)
@@ -504,6 +589,9 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(target.write_bytes, data)
+        mode = await self._transfer_exec(f"stat -L -c %a {shlex.quote(source_path)}")
+        self._check(mode, f"read the mode of {source_path}")
+        target.chmod(0o755 if int((mode.stdout or "").strip(), 8) & stat.S_IXUSR else 0o644)
 
     async def _get_dir(self, source_dir: str, target_dir: Path | str) -> None:
         archive = _scratch_path()
@@ -525,7 +613,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         encoded = base64.b64encode(data).decode("ascii")
         try:
             for index, start in enumerate(range(0, max(len(encoded), 1), _B64_CHUNK_CHARS)):
-                await sandbox.filesystem.write_file(f"{parts}.{index:06d}", encoded[start : start + _B64_CHUNK_CHARS])
+                part, name = encoded[start : start + _B64_CHUNK_CHARS], f"{parts}.{index:06d}"
+                await self._retry_server_error(partial(sandbox.filesystem.write_file, name, part))
             target = shlex.quote(path)
             result = await self._transfer_exec(
                 f'mkdir -p "$(dirname {target})" && cat {parts}.* | base64 -d > {target} '
@@ -543,17 +632,29 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             result = await self._transfer_exec(
                 f"[ -f {source} ] || {{ echo 'no such file' >&2; exit 1; }}; "
                 f"base64 < {source} | split -b {_B64_CHUNK_CHARS} -a 4 - {parts}. && "
-                f'wc -c < {source} && for part in {parts}.*; do [ -e "$part" ] && echo "$part"; done; true'
+                f'wc -c < {source} && for part in {parts}.*; do if [ -e "$part" ]; then echo "$part"; fi; done'
             )
             self._check(result, f"read {path}")
             size, *names = (result.stdout or "").split()
-            chunks = [await sandbox.filesystem.read_file(name) for name in names]
+            chunks = [await self._retry_server_error(partial(sandbox.filesystem.read_file, name)) for name in names]
         finally:
             await self._remove(f"{parts}.*")
         data = base64.b64decode("".join(chunks))
         if len(data) != int(size):
             raise RuntimeError(f"Could not read {path}: got {len(data)} of {size} bytes")
         return data
+
+    async def _retry_server_error(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Repeat a file read or write, which is safe to do twice, when the platform fails to answer it."""
+        for delay in (1, 4, 10):
+            try:
+                return await call()
+            except ApiError as error:
+                if error.status < 500:
+                    raise
+                self.logger.debug(f"Retrying a file request: {error}")
+            await asyncio.sleep(delay)
+        return await call()
 
     async def _transfer_exec(self, command: str) -> ExecResult:
         return await self._sandbox_exec(command, shell="sh", cwd="/", timeout_sec=_TRANSFER_TIMEOUT_S)
@@ -583,7 +684,6 @@ class _Compose(DinDComposeOps):
     _ENVIRONMENT_DIR = "/harbor/environment"
     _MOUNTS_FILE = "docker-compose-mounts.json"
     _EXEC_ENV_PREFIX = "HARBOR_EXEC_ENV_"
-    _EXEC_ID_VAR = "HARBOR_EXEC_ID"
     _DOCKERD_WAIT_S = 60
     _MAIN_WAIT_S = 60
 
@@ -617,6 +717,9 @@ class _Compose(DinDComposeOps):
             self._MAIN_WAIT_S,
             "The main compose service did not start",
         )
+        if workdir := env.task_env_config.workdir:
+            make = ["exec", "-T", "-u", "root", MAIN_SERVICE_NAME, "mkdir", "-p", workdir]
+            env._check(await self._compose_exec(make, timeout_sec=30), "create workdir")
 
     async def _start_docker(self) -> None:
         # Some providers run the image's entrypoint, which starts dockerd; others do not.
@@ -654,10 +757,17 @@ class _Compose(DinDComposeOps):
         ]
 
     def _compose_command(self, subcommand: list[str]) -> list[str]:
-        files = [f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name}", f"{self._COMPOSE_DIR}/{self._MOUNTS_FILE}"]
+        files = []
+        if self._env.task_env_config.docker_image:
+            files.append(f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name}")
         if (self._env.environment_dir / COMPOSE_FILE_NAME).is_file():
             files.append(f"{self._ENVIRONMENT_DIR}/{COMPOSE_FILE_NAME}")
-        files += [*self._extra_files(), f"{self._COMPOSE_DIR}/{ENV_COMPOSE_NAME}"]
+        # Harbor's mounts come last so a task cannot replace its log directories.
+        files += [
+            *self._extra_files(),
+            f"{self._COMPOSE_DIR}/{ENV_COMPOSE_NAME}",
+            f"{self._COMPOSE_DIR}/{self._MOUNTS_FILE}",
+        ]
         flags = [arg for path in files for arg in ("-f", path)]
         return [
             "docker", "compose", "-p", "harbor", "--project-directory", self._ENVIRONMENT_DIR, *flags, *subcommand,
@@ -694,11 +804,6 @@ class _Compose(DinDComposeOps):
             flags.append(f"-u {shlex.quote(str(user))}")
         service = service or MAIN_SERVICE_NAME
         argv = ["bash" if service == MAIN_SERVICE_NAME else "sh", "-c", command]
-        if timeout_sec:
-            # Killing the Docker CLI leaves the process running in the container, so the deadline
-            # applies inside the container first.
-            argv = ["timeout", "-k", "5", str(timeout_sec), *argv]
-            timeout_sec += 15
         with self._env._exec_span(
             command, service=service, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
         ) as span:
@@ -709,30 +814,15 @@ class _Compose(DinDComposeOps):
     async def _exec_in(
         self, service: str, argv: list[str], flags: list[str], exec_env: dict[str, str], timeout_sec: int | None
     ) -> ExecResult:
-        marker = uuid.uuid4().hex
-        flags.append(f"-e {self._EXEC_ID_VAR}={marker}")
+        # Stopping the Docker CLI leaves the process in the container, so it carries the marker too.
+        flags.append(f'-e {_EXEC_ID_VAR}="${_EXEC_ID_VAR}"')
         parts = [shlex.join(self._compose_command(["exec", "-T"])), *flags, shlex.join([service, *argv])]
-        try:
-            return await self._run(" ".join(parts), exec_env, timeout_sec)
-        except BaseException:
-            await self._kill_exec(marker)
-            raise
+        return await self._run(" ".join(parts), exec_env, timeout_sec)
 
     async def main_sh(self, command: str) -> ExecResult:
         """Run a trace command as root in the main service."""
         argv = ["exec", "-T", "-u", "root", MAIN_SERVICE_NAME, "sh", "-c", command]
         return await self._compose_exec(argv, timeout_sec=30)
-
-    async def _kill_exec(self, marker: str) -> None:
-        """Kill what an interrupted exec left running in its container, found by inherited env."""
-        try:
-            await self._host_exec(
-                f"for env in $(grep -l {self._EXEC_ID_VAR}={marker} /proc/[0-9]*/environ 2>/dev/null); do "
-                'pid=${env#/proc/}; kill -9 "${pid%/environ}"; done; true',
-                timeout_sec=30,
-            )
-        except Exception as error:
-            self._env.logger.debug(f"Could not stop an interrupted compose command: {error}")
 
     async def _compose_exec(self, subcommand: list[str], timeout_sec: int | None = None) -> ExecResult:
         return await self._run(shlex.join(self._compose_command(subcommand)), {}, timeout_sec)
@@ -760,3 +850,27 @@ class _Compose(DinDComposeOps):
 
 def _scratch_path() -> str:
     return f"/tmp/.computesdk-{uuid.uuid4().hex}"
+
+
+def _as_user(command: str, user: str, *, keep_home: bool) -> str:
+    """Wrap a command to run as ``user``, given like Docker's ``--user``: name or uid, with an optional group.
+
+    ``setpriv`` keeps the image's PATH, which PAM resets under ``su``, and takes uids without an
+    account. BusyBox images only have ``su``.
+    """
+    name, _, group = user.partition(":")
+    home = "" if keep_home else 'HOME=$(printf %s "$entry" | cut -d: -f6); export HOME="${HOME:-/}"; '
+    return (
+        f"u={shlex.quote(name)}; g={shlex.quote(group)}; set -- {command}; "
+        'entry=$(getent passwd "$u"); account=${entry%%:*}; '
+        'uid=$(id -u "$u" 2>/dev/null || echo "$u"); '
+        'if [ -n "$g" ]; then gid=$(getent group "$g" | cut -d: -f3); gid=${gid:-$g}; '
+        'else gid=$(id -g "$u" 2>/dev/null || echo 0); fi; '
+        f'{home}export USER="${{account:-$u}}" LOGNAME="${{account:-$u}}"; '
+        "groups=--clear-groups; "
+        'if [ -n "$account" ] && [ -z "$g" ]; then groups=--init-groups; fi; '
+        'if setpriv --reuid "$uid" --regid "$gid" "$groups" true 2>/dev/null; then '
+        'exec setpriv --reuid "$uid" --regid "$gid" "$groups" "$@"; '
+        'elif [ -n "$account" ] && [ -z "$g" ]; then exec su -m -s /bin/sh -c \'exec "$@"\' -- "$account" sh "$@"; '
+        'else echo "cannot run as user $u: the image has no usable setpriv" >&2; exit 126; fi'
+    )

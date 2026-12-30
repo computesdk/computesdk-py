@@ -18,6 +18,7 @@ from .types import SandboxInfo, SandboxSize
 _CREATE_REQUEST_TIMEOUT_S = 310.0
 _CREATE_DEADLINE_S = 6 * 60.0
 _CREATE_POLL_S = 2.0
+_CREATE_REPLAY_MAX_S = 15.0
 
 
 def build_create_body(
@@ -87,20 +88,24 @@ class SandboxManager:
         ``idempotency_key``, ``extra`` (raw body fields). ``env`` is applied to every
         command. With no options the platform routes to its default provider.
 
-        A network failure replays the create under the same idempotency key, so one
-        call never boots two sandboxes. If the outcome is still unknown after 6
-        minutes, raises ``ClientError("create_outcome_unknown")``.
+        A network failure or server error replays the create under the same
+        idempotency key, so one call never boots two sandboxes. If the outcome is
+        still unknown after 6 minutes, raises ``ClientError("create_outcome_unknown")``,
+        with ``sandbox_id`` set when the platform named the sandbox.
         """
         client = self._compute._client
         body = build_create_body(**options)
         key = body["idempotencyKey"]
         deadline = time.monotonic() + _CREATE_DEADLINE_S
+        backoff = _CREATE_POLL_S
+        sandbox_id: str | None = None
 
         def outcome_unknown() -> ClientError:
             return ClientError(
                 "create_outcome_unknown",
                 f"Create did not settle within {_CREATE_DEADLINE_S:.0f}s; a sandbox may exist "
                 f"(idempotency key {key}). Check compute.sandbox.list() before retrying.",
+                sandbox_id=sandbox_id,
             )
 
         while True:
@@ -112,10 +117,17 @@ class SandboxManager:
                 )
             except ApiError as error:
                 # An unresolved create may still finish; the platform asks for a replay of the same key.
-                if not error.retryable and error.code != "sandbox_create_unresolved":
+                server_error = error.status >= 500 and error.code not in MARKET_CODES
+                if not (error.retryable or server_error or error.code == "sandbox_create_unresolved"):
                     raise
-                delay = error.retry_after_s or _CREATE_POLL_S
+                details = error.details or {}
+                sandbox_id = details.get("sandboxId") or sandbox_id
+                delay = error.retry_after_s or backoff
+                backoff = min(backoff * 2, _CREATE_REPLAY_MAX_S)
                 if time.monotonic() + delay >= deadline:
+                    # Placement attempts mean every provider refused, so nothing was created.
+                    if "attempts" in details:
+                        raise
                     raise outcome_unknown() from error
                 await asyncio.sleep(delay)
                 continue
@@ -127,6 +139,7 @@ class SandboxManager:
                     raise outcome_unknown() from error
                 raise
             detail = data["sandbox"]
+            sandbox_id = detail["id"]
             while detail["status"] == "creating" and time.monotonic() < deadline:
                 await asyncio.sleep(_CREATE_POLL_S)
                 try:

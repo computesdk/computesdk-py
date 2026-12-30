@@ -19,7 +19,7 @@ import re
 import signal
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,16 +40,32 @@ class EventLog:
     def __init__(self, trial_dir: Path, session_id: str) -> None:
         self.directory = trial_dir / TRACE_DIR
         self.session_id = session_id
-        self._secrets: set[str] = set()
+        self._secrets: list[str] = []
         self._next_id = 0
         self.hide_secrets(os.environ)
 
     def hide_secrets(self, env: Mapping[str, str]) -> None:
-        self._secrets.update(
-            value for name, value in env.items() if _SECRET_NAME.search(name) and len(value) >= _MIN_SECRET_CHARS
-        )
+        values = {value for name, value in env.items() if _SECRET_NAME.search(name) and len(value) >= _MIN_SECRET_CHARS}
+        escaped = {json.dumps(value)[1:-1] for value in values}
+        # Longest first, so a secret that contains another one is replaced whole.
+        self._secrets = sorted({*self._secrets, *values, *escaped}, key=lambda secret: (-len(secret), secret))
+
+    def redact_stream(self, data: bytes) -> tuple[bytes, bytes]:
+        """Redact a chunk of a longer stream. Returns it and the end that may be a secret's start."""
+        secrets = [secret.encode() for secret in self._secrets]
+        for secret in secrets:
+            data = data.replace(secret, b"[secret]")
+        longest = max((len(secret) for secret in secrets), default=1)
+        for size in range(min(longest - 1, len(data)), 0, -1):
+            if any(secret.startswith(data[-size:]) for secret in secrets):
+                return data[:-size], data[-size:]
+        return data, b""
 
     def _clean(self, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {self._clean(key): self._clean(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._clean(item) for item in value]
         if not isinstance(value, str):
             return value
         for secret in self._secrets:
@@ -114,6 +130,7 @@ def read_trial(trial_dir: Path, prices: Mapping[str, float], now: float | None =
     now = time.time() if now is None else now
     view = TrialView(trial_dir.name)
     costs: dict[str, float] = {}
+    rates: dict[str, tuple[float, float]] = {}
     for event in _json_lines(trial_dir / TRACE_DIR / EVENTS_FILE):
         kind = event["event"]
         role = "verifier" if "verifier" in event["session"] else "agent"
@@ -123,11 +140,16 @@ def read_trial(trial_dir: Path, prices: Mapping[str, float], now: float | None =
         elif kind == "sandbox_created":
             view.provider = event.get("provider", "")
             view.sandboxes[sandbox_id] = False
-            created = datetime.fromisoformat(event["time"]).timestamp()
-            costs[sandbox_id] = (now - created) * (event.get("usd_per_second") or 0)
+            created, rate = _timestamp(event), event.get("usd_per_second") or 0
+            rates[sandbox_id] = created, rate
+            costs[sandbox_id] = (now - created) * rate
+        elif kind == "create_unresolved":
+            view.sandboxes[sandbox_id] = False
         elif kind == "sandbox_destroyed":
-            view.sandboxes[sandbox_id] = event.get("confirmed", False)
-            costs[sandbox_id] = event.get("cost_usd", costs.get(sandbox_id, 0.0))
+            confirmed = view.sandboxes[sandbox_id] = event.get("confirmed", False)
+            if confirmed:  # otherwise it may still be billing
+                created, rate = rates.get(sandbox_id, (0.0, 0.0))
+                costs[sandbox_id] = event.get("cost_usd", (_timestamp(event) - created) * rate)
             view.stage = f"{role}: sandbox destroyed"
         elif kind == "exec_start":
             view.stage = f"{role}: {' '.join(event['command'].split())[:60]}"
@@ -151,6 +173,10 @@ def read_trial(trial_dir: Path, prices: Mapping[str, float], now: float | None =
         rewards = (result.get("verifier_result") or {}).get("rewards") or {}
         view.reward = ", ".join(f"{name}={value}" for name, value in rewards.items())
     return view
+
+
+def _timestamp(event: Mapping[str, Any]) -> float:
+    return datetime.fromisoformat(event["time"]).timestamp()
 
 
 def _json_document(path: Path) -> dict[str, Any]:
@@ -214,7 +240,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.budget is not None and total_usd(views) >= args.budget * _BUDGET_STOP_FRACTION:
             print(f"Spend is near the ${args.budget:.2f} budget; stopping the job.", flush=True)
             if args.stop_pid:
-                os.kill(args.stop_pid, signal.SIGINT)
+                with suppress(ProcessLookupError):
+                    os.kill(args.stop_pid, signal.SIGINT)
             return 3
         job = _json_document(args.job_dir / "result.json")
         if args.once or job.get("finished_at"):

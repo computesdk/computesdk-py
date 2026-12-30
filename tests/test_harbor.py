@@ -1,6 +1,10 @@
 import asyncio
+import base64
+import io
 import json
 import shlex
+import tarfile
+import time
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -10,14 +14,14 @@ import pytest
 
 pytest.importorskip("harbor")
 
-from harbor.environments.base import ServiceOperationsUnsupportedError  # noqa: E402
+from harbor.environments.base import ExecResult, ServiceOperationsUnsupportedError  # noqa: E402
 from harbor.models.task.config import EnvironmentConfig  # noqa: E402
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 import computesdk.harbor as harbor_module  # noqa: E402
 from computesdk import ClientError, Compute  # noqa: E402
 from computesdk.harbor import ComputeSDKEnvironment  # noqa: E402
-from computesdk.harbor_watch import read_trial  # noqa: E402
+from computesdk.harbor_watch import EventLog, read_trial  # noqa: E402
 
 
 class FakePlatform:
@@ -33,6 +37,9 @@ class FakePlatform:
         self.exit_codes: dict[str, int] = {}
         self.replies: list[tuple[str, httpx.Response]] = []
         self.files: dict[str, str] = {}
+        self.statuses: list[str] = []
+        self.file_errors: list[httpx.Response] = []
+        self.cost: dict[str, float] = {"costUsd": 0.25}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0)
@@ -56,12 +63,15 @@ class FakePlatform:
                 },
             )
         if request.method == "GET" and path == "/sb":
-            return httpx.Response(200, json={"sandbox": {"id": "sb", "status": "destroyed", "cost": {"costUsd": 0.25}}})
+            status = self.statuses.pop(0) if self.statuses else "destroyed"
+            return httpx.Response(200, json={"sandbox": {"id": "sb", "status": status, "cost": self.cost}})
         if request.method == "DELETE" and path == "/sb":
             self.destroyed.append("sb")
             return httpx.Response(200, json={})
         if path == "/sb/files" and request.method == "GET":
             return httpx.Response(200, json={"type": "file", "content": self.files[request.url.params["path"]]})
+        if path == "/sb/files" and self.file_errors:
+            return self.file_errors.pop()
         if path == "/sb/files":
             return httpx.Response(201, json={})
         if path == "/sb/commands":
@@ -147,6 +157,93 @@ async def test_unresolved_create_is_replayed_instead_of_booting_a_second_sandbox
     assert len({create["idempotencyKey"] for create in platform.creates}) == 1
 
 
+async def test_server_error_on_create_is_replayed_under_the_same_key(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_POLL_S", 0)
+    platform.create_errors["daytona"] = httpx.Response(500, json={"error": "boom"})
+    env = environment(tmp_path)
+    starting = asyncio.create_task(env.start(force_build=False))
+    while len(platform.creates) < 3:
+        await asyncio.sleep(0)
+    platform.create_errors.clear()
+    await starting
+    assert {create["provider"] for create in platform.creates} == {"daytona"}
+    assert len({create["idempotencyKey"] for create in platform.creates}) == 1
+
+
+async def test_refused_placement_falls_back_after_the_create_deadline(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    platform.create_errors["daytona"] = httpx.Response(502, json={"error": "refused", "details": {"attempts": []}})
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
+
+
+async def test_sandbox_of_an_unresolved_create_is_destroyed(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    details = {"code": "sandbox_create_unresolved", "sandboxId": "sb"}
+    platform.create_errors["daytona"] = httpx.Response(503, json={"error": "in progress", "details": details})
+    env = environment(tmp_path)
+    with pytest.raises(ClientError, match="did not settle"):
+        await env.start(force_build=False)
+    assert platform.destroyed == ["sb"]
+    assert read_trial(tmp_path / "trial", {}).sandboxes == {"sb": True}
+
+
+async def test_cancelled_start_does_not_boot_the_next_provider(tmp_path: Path, platform: FakePlatform) -> None:
+    platform.create_gate = asyncio.Event()
+    platform.create_errors["daytona"] = httpx.Response(400, json={"error": "no capacity"})
+    env = environment(tmp_path)
+    starting = asyncio.create_task(env.start(force_build=False))
+    while not platform.creates:
+        await asyncio.sleep(0)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    platform.create_gate.set()
+    await env.stop(delete=True)
+    assert [create["provider"] for create in platform.creates] == ["daytona"]
+
+
+async def test_cancelled_stop_still_destroys_the_sandbox(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    observing, release = asyncio.Event(), asyncio.Event()
+
+    async def watch_once() -> None:
+        observing.set()
+        await release.wait()
+
+    monkeypatch.setattr(env, "_watch_once", watch_once)
+    stopping = asyncio.create_task(env.stop(delete=True))
+    await observing.wait()
+    stopping.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert platform.destroyed == ["sb"]
+
+
+async def test_stop_waits_for_a_slow_destroy(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _: real_sleep(0))
+    platform.statuses = ["destroying"] * 6
+    await env.stop(delete=True)
+    assert read_trial(tmp_path / "trial", {}).sandboxes == {"sb": True}
+
+
 async def test_compose_tasks_only_use_compose_providers(tmp_path: Path, platform: FakePlatform) -> None:
     platform.create_errors["daytona"] = httpx.Response(400, json={"error": "no capacity"})
     env = environment(tmp_path, compose=True)
@@ -185,10 +282,83 @@ async def test_exec_runs_bash_in_the_image_workdir(tmp_path: Path, platform: Fak
 
     call = platform.commands[-1]
     assert shlex.split(call["command"]) == ["bash", "-c", "set -o pipefail; echo 'hi'"]
+    assert call["env"].pop("HARBOR_EXEC_ID")
     assert (call["cwd"], call["env"], call["timeoutMs"]) == ("/app", {"A": "1", "B": "2"}, 5000)
 
-    await env.exec("whoami", user="agent", timeout_sec=5)
-    assert shlex.split(platform.commands[-1]["command"]) == ["su", "agent", "-s", "/bin/bash", "-c", "bash -c whoami"]
+
+async def test_exec_reports_a_timeout_as_exit_124_and_kills_the_command(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    timed_out = {"exitCode": 124, "stderr": "Command timed out after 1000ms"}
+    for answer in (
+        httpx.Response(504, json={"error": "timed out", "code": "command_timeout"}),
+        httpx.Response(200, json=timed_out),
+    ):
+        platform.replies = [("sleep 99", answer)]
+        result = await env.exec("sleep 99", timeout_sec=1)
+        assert result.return_code == 124
+        assert "kill -9" in platform.commands[-1]["command"]
+
+
+async def test_long_quoted_command_for_another_user_stays_under_the_length_limit(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    for count in (500, 2_000, 4_000, 20_000):
+        assert (await env.exec("echo " + "'x' " * count, user="agent")).return_code == 0
+    assert max(len(call["command"]) for call in platform.commands) <= 64 * 1024
+
+
+async def test_upload_dir_keeps_the_target_directory_mode_and_file_modes(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path)
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    (source / "run.sh").write_text("true")
+    (source / "run.sh").chmod(0o755)
+    archives: list[bytes] = []
+
+    async def write_bytes(data: bytes, path: str) -> None:
+        archives.append(data)
+
+    monkeypatch.setattr(env, "_write_bytes", write_bytes)
+    await env.start(force_build=False)
+    archives.clear()
+    await env.upload_dir(source, "/tests")
+    with tarfile.open(fileobj=io.BytesIO(archives[0])) as archive:
+        assert [member.name.removeprefix("./") for member in archive] == ["run.sh"]
+
+    await env.upload_file(source / "run.sh", "/run.sh")
+    assert "chmod a+x /run.sh" in platform.commands[-1]["command"]
+
+
+async def test_file_write_is_retried_after_a_server_error(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _: real_sleep(0))
+    platform.file_errors = [httpx.Response(500)]
+    await env.upload_file(tmp_path / "environment/Dockerfile", "/Dockerfile")
+    assert not platform.file_errors
+
+
+async def test_failed_read_reports_the_reason(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+
+    async def transfer(command: str) -> ExecResult:
+        run = await asyncio.create_subprocess_exec("sh", "-c", f"split() {{ return 1; }}; {command}", stdout=-1)
+        stdout, _ = await run.communicate()
+        return ExecResult(stdout=stdout.decode(), stderr="disk full", return_code=run.returncode or 0)
+
+    env._sandbox = object()
+    env._transfer_exec = transfer
+    (tmp_path / "file").write_text("hi")
+    with pytest.raises(RuntimeError, match="disk full"):
+        await env._read_bytes(str(tmp_path / "file"))
 
 
 async def test_exec_without_a_timeout_runs_detached_and_survives_a_dropped_poll(
@@ -201,6 +371,7 @@ async def test_exec_without_a_timeout_runs_detached_and_survives_a_dropped_poll(
     platform.replies = [
         ("setsid", httpx.Response(200, json={"exitCode": 0})),
         (".exit", httpx.Response(503, json={"error": "try again"})),
+        (".exit", httpx.Response(504, json={"error": "timed out", "code": "command_timeout"})),
         (".exit", httpx.Response(200, json={"exitCode": 0, "stdout": ""})),
         (".exit", httpx.Response(200, json={"exitCode": 0, "stdout": "3\n"})),
         (".out", httpx.Response(200, json={"exitCode": 0, "stdout": "2\n/tmp/part"})),
@@ -235,7 +406,7 @@ async def test_compose_exec_keeps_env_values_out_of_the_command(tmp_path: Path, 
     assert "sk-secret" not in main["command"]
     assert "OPENAI_API_KEY=" in main["command"]
     assert main["env"]["HARBOR_EXEC_ENV_0"] == "sk-secret"
-    assert "api timeout -k 5 5 sh -c" in sidecar["command"]
+    assert "api sh -c" in sidecar["command"]
 
 
 async def test_cancelled_compose_exec_kills_the_process_in_the_container(
@@ -251,8 +422,9 @@ async def test_cancelled_compose_exec_kills_the_process_in_the_container(
     with pytest.raises(asyncio.CancelledError):
         await running
     launch = next(call["command"] for call in platform.commands if "codex exec" in call["command"])
-    marker = launch.split("HARBOR_EXEC_ID=")[1][:32]
-    assert f"HARBOR_EXEC_ID={marker} /proc" in platform.commands[-1]["command"]
+    marker = next(call["env"]["HARBOR_EXEC_ID"] for call in platform.commands if call["command"] == launch)
+    assert '-e HARBOR_EXEC_ID="$HARBOR_EXEC_ID"' in launch.replace("'\"'\"'", "'")
+    assert any(f"HARBOR_EXEC_ID={marker} /proc" in call["command"] for call in platform.commands)
 
 
 async def test_single_container_tasks_have_no_services(tmp_path: Path, platform: FakePlatform) -> None:
@@ -300,6 +472,48 @@ async def test_watched_files_are_copied_while_they_grow(tmp_path: Path, platform
     await env._watch_once()
     assert not platform.replies
     assert (tmp_path / "trial/computesdk/live/trial-1/logs/agent/codex.txt").read_text() == "hi!"
+
+
+async def test_watched_files_are_copied_without_secrets_split_across_chunks(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, persistent_env={"OPENAI_API_KEY": "sk-very-secret"})
+    await env.start(force_build=False)
+    full = b"key=sk-very-secret\n"
+    for end, start in ((10, 0), (len(full), 10)):
+        chunk = base64.b64encode(full[start:end]).decode()
+        platform.replies = [
+            ("for f in", httpx.Response(200, json={"exitCode": 0, "stdout": f"{end} /logs/agent/codex.txt\n"})),
+            (f"tail -c +{start + 1} ", httpx.Response(200, json={"exitCode": 0, "stdout": chunk})),
+        ]
+        await env._watch_once()
+    assert (tmp_path / "trial/computesdk/live/trial-1/logs/agent/codex.txt").read_bytes() == b"key=[secret]\n"
+
+
+def test_event_log_hides_nested_and_overlapping_secrets(tmp_path: Path) -> None:
+    log = EventLog(tmp_path, "s")
+    log.hide_secrets({"A_KEY": "abcdefgh", "B_KEY": "abcdefgh-longer"})
+    log.event("x", nested={"list": ["abcdefgh-longer", {"value": "abcdefgh"}]})
+    record = json.loads((tmp_path / "computesdk/events.jsonl").read_text())
+    assert record["nested"] == {"list": ["[secret]", {"value": "[secret]"}]}
+
+
+async def test_cost_stops_when_the_sandbox_is_destroyed(tmp_path: Path, platform: FakePlatform) -> None:
+    platform.cost = {}
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    await env.stop(delete=True)
+    assert read_trial(tmp_path / "trial", {}, now=time.time() + 3600).sandbox_usd < 1
+
+
+async def test_compose_file_may_name_the_main_image(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, compose=True, image=None)
+    env.task_env_config.workdir = "/work"
+    await env.start(force_build=False)
+    up = next(call["command"] for call in platform.commands if "up -d" in call["command"])
+    assert "docker-compose-prebuilt" not in up
+    assert up.index("environment/docker-compose.yaml") < up.index("docker-compose-mounts.json")
+    assert any("mkdir -p /work" in call["command"] for call in platform.commands)
 
 
 def test_requires_a_prebuilt_image(tmp_path: Path) -> None:

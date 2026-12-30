@@ -48,7 +48,7 @@ await compute.sandbox.create(size="large")                       # small … 3xl
 await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeout=1800, label="ci")
 ```
 
-`timeout` is the sandbox lifetime in seconds. `env={...}` is applied to every command. Create is idempotent: a network failure replays the same request instead of booting a second sandbox.
+`timeout` is the sandbox lifetime in seconds. `env={...}` is applied to every command. Create is idempotent: a network failure or server error replays the same request instead of booting a second sandbox.
 
 ## Sandbox API
 
