@@ -79,7 +79,8 @@ _SAMPLE_COMMAND = (
     "echo memory_bytes $(cat /sys/fs/cgroup/memory.current 2>/dev/null); "
     "echo meminfo $(head -n 3 /proc/meminfo); "
     "echo disk $(df -k / | tail -n 1); "
-    "echo processes $(for p in /proc/[0-9]*/exe; do readlink $p; done 2>/dev/null | sort | uniq -c | sort -rn | head -n 30)"
+    "echo processes $(for p in /proc/[0-9]*/exe; do readlink $p; done 2>/dev/null "
+    "| sort | uniq -c | sort -rn | head -n 30)"
 )
 
 
