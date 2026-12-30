@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("harbor")
 
 from harbor.environments.base import ExecResult, ServiceOperationsUnsupportedError  # noqa: E402
-from harbor.models.task.config import EnvironmentConfig  # noqa: E402
+from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy  # noqa: E402
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 import computesdk.harbor as harbor_module  # noqa: E402
@@ -173,6 +173,14 @@ async def test_image_with_its_own_user_runs_where_root_is_available(tmp_path: Pa
     await env.exec("true", timeout_sec=5)
     assert "u=nobody" in platform.commands[-1]["command"]
     assert platform.commands[-1]["env"]["HOME"] == "/tmp"
+
+
+async def test_task_without_network_runs_in_an_offline_namespace(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    await env.start(force_build=False)
+    assert any("unshare --net=" in call["command"] for call in platform.commands)
+    await env.exec("true", timeout_sec=5, user="nobody")
+    assert platform.commands[-1]["command"].startswith("nsenter --net=")
 
 
 async def test_unresolved_create_is_replayed_then_tried_elsewhere(

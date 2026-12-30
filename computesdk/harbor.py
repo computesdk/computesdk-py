@@ -92,6 +92,15 @@ _ROOT_USERS = ("root", "0", "root:root", "0:0")
 _WATCH_CHUNK_BYTES = 512 * 1024
 # Every process a command starts inherits this variable, so a stopped command is found by it.
 _EXEC_ID_VAR = "HARBOR_EXEC_ID"
+# A task without network access runs in this network namespace, which has only a loopback device. The
+# sandbox itself stays online, because the provider's own agent needs that.
+_OFFLINE_NETWORK = "/run/computesdk-offline"
+_LOOPBACK_UP = "import fcntl, socket, struct; fcntl.ioctl(socket.socket(), 0x8914, struct.pack('16sH14x', b'lo', 1))"
+_OFFLINE_SETUP = (
+    f"mkdir -p /run && touch {_OFFLINE_NETWORK} && unshare --net={_OFFLINE_NETWORK} true && "
+    f"nsenter --net={_OFFLINE_NETWORK} sh -c "
+    + shlex.quote(f"ip link set lo up 2>/dev/null || python3 -c {shlex.quote(_LOOPBACK_UP)}")
+)
 # Load, CPU time, memory, disk and running programs, from files every Linux image has.
 _SAMPLE_COMMAND = (
     "echo load $(cat /proc/loadavg); "
@@ -190,7 +199,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @property
     def capabilities(self) -> EnvironmentCapabilities:
-        return EnvironmentCapabilities(docker_compose=True)
+        return EnvironmentCapabilities(docker_compose=True, disable_internet=not self._uses_compose)
 
     @property
     def _uses_compose(self) -> bool:
@@ -245,6 +254,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 # Harbor skips this unless extra compose files alone made this a compose task.
                 await self._upload_environment_dir_after_start()
                 return
+            if self._network_disabled:
+                self._check(await self._sandbox_exec(_OFFLINE_SETUP, shell="sh", timeout_sec=30), "cut the network")
             if workdir := self.task_env_config.workdir:
                 self._check(await self.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/", user="root"), "create workdir")
             if created := await self.ensure_dirs(self._mount_targets(writable_only=True)):
@@ -543,7 +554,13 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         cwd = effective_exec_cwd(cwd, self.task_env_config.workdir, self._image_workdir)
         with self._exec_span(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user) as span:
             result = await self._sandbox_exec(
-                command, shell="bash", cwd=cwd, env=env, timeout_sec=timeout_sec, user=user
+                command,
+                shell="bash",
+                cwd=cwd,
+                env=env,
+                timeout_sec=timeout_sec,
+                user=user,
+                offline=self._network_disabled,
             )
             span.update(exit_code=result.return_code, stdout=result.stdout, stderr=result.stderr)
         return result
@@ -561,6 +578,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         env: Mapping[str, str] | None = None,
         timeout_sec: float | None = None,
         user: str | int | None = None,
+        offline: bool = False,
     ) -> ExecResult:
         """Run ``command`` in the sandbox itself, which for compose tasks is the Docker host."""
         sandbox = self._require_sandbox()
@@ -579,6 +597,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 command = f"{shell} -c {shlex.quote(command)}"
             if user is not None and str(user) not in _ROOT_USERS:
                 command = _as_user(command, str(user), keep_home="HOME" in env)
+            if offline:
+                command = f"nsenter --net={_OFFLINE_NETWORK} sh -c {shlex.quote(command)}"
             try:
                 if timeout > COMMAND_TIMEOUT_LIMIT_S:
                     return await self._run_detached(command, cwd=cwd, env=env, timeout=timeout, user=user)
