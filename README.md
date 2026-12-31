@@ -10,6 +10,7 @@ Version 0.2 is a rewrite on the platform API (`https://platform.computesdk.com/a
 pip install computesdk                    # the client
 pip install "computesdk[openai-agents]"   # plus the OpenAI Agents SDK sandbox backend
 pip install "computesdk[deepagents]"      # plus the Deep Agents (LangChain) sandbox backend, Python 3.11+
+pip install "computesdk[harbor]"          # plus the Harbor (Terminal-Bench) environment, Python 3.12+
 ```
 
 Requires Python 3.10+. Create an API key at https://platform.computesdk.com and export it:
@@ -47,7 +48,7 @@ await compute.sandbox.create(size="large")                       # small … 3xl
 await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeout=1800, label="ci")
 ```
 
-`timeout` is the sandbox lifetime in seconds. `env={...}` is applied to every command. Create is idempotent: a network failure replays the same request instead of booting a second sandbox.
+`timeout` is the sandbox lifetime in seconds. `env={...}` is applied to every command. Create is idempotent: a network failure or server error replays the same request instead of booting a second sandbox.
 
 ## Sandbox API
 
@@ -59,6 +60,7 @@ await compute.sandbox.create(cpus=2, memory_mb=4096, image="python:3.12", timeou
 | `filesystem.read_file / write_file / mkdir / readdir / exists / remove` | Text file operations on absolute paths. |
 | `get_url(port)` | Preview URL for a port. |
 | `refresh()` / `destroy()` | Re-read status; destroy (repeat calls are no-ops). |
+| `extend(timeout)` | Set the lifetime, in seconds since creation, on providers that can extend a running sandbox. |
 
 `compute.sandbox.get(id)`, `compute.sandbox.list()` and `compute.sandbox.destroy(id)` manage existing sandboxes. Errors are `ApiError` (with `status`, `code`, `retryable`), `SandboxNotFoundError`, `ClientError` and `CommandTimeoutError`, all subclasses of `ComputeError`.
 
@@ -155,10 +157,31 @@ with ComputeSDKSandbox.create(provider="e2b", timeout=900) as backend:
 
 `create()` takes the same arguments as `compute.sandbox.create()` and destroys the sandbox when the `with` block exits; `attach(sandbox_id)` wraps an existing sandbox and leaves it running. Both the sync and async (`aexecute`, `aupload_files`, ...) methods are supported. Pass a longer `timeout` in seconds for long commands; the sandbox's own lifetime still applies.
 
+## Harbor (Terminal-Bench)
+
+`computesdk.harbor.ComputeSDKEnvironment` (beta) is a [Harbor](https://www.harborframework.com) environment, so Harbor trials run in ComputeSDK sandboxes:
+
+```bash
+harbor run -d terminal-bench/terminal-bench@v4.1.0 -a codex -m openai/gpt-6-luna \
+    -e computesdk.harbor:ComputeSDKEnvironment --ek provider_order=daytona,modal
+```
+
+It needs your own provider key (BYOK) connected to ComputeSDK, because managed accounts refuse custom images and raw resource sizes. `daytona`, `daytona-v0`, `modal`, `microsandbox` and `promigence` each passed one graded Terminal-Bench task; no other provider has passed it yet.
+
+Each sandbox boots the task's prebuilt `docker_image` on that account, trying `provider_order` in turn; single-container tasks without one are rejected, and compose files must name an image for every service. Docker Compose tasks run in a Docker-in-Docker sandbox on `compose_provider_order` (default `daytona`; Modal can't run it yet). A single-container image whose Dockerfile sets a non-root `USER` skips Daytona, which gives no root access there; commands still run as that user. Other `--ek` options: `sandbox_timeout_sec` (default 36000), `lease_sec`, `label_prefix`, `credential_source` and `dind_image`. Single-container tasks can run without network access, though a root process that sets out to escape that can; network allowlists, Compose tasks without network, GPUs and SSH aren't supported.
+
+If the machine running Harbor dies, its sandboxes end by themselves about `lease_sec` (default 900) after its last renewal. On Daytona the sandbox gets a short lifetime that the adapter keeps extending (a new sandbox starts with about 7 minutes more). Modal can't extend one, so there, and on any other provider for now, a small process inside the sandbox ends it instead; the platform may list it as running until `sandbox_timeout_sec`. A run also loses its sandboxes if it can't reach the platform for that long.
+
+Every trial keeps a trace in `<trial>/computesdk/`: `events.jsonl` has each sandbox create and destroy, command, transfer and resource sample (known secret values are removed), and `live/` has the agent's and grader's files, copied while they grow; the last few seconds may be missing there, but Harbor's own copy under `<trial>/agent` is complete. Follow a job's stages, tokens and spend with:
+
+```bash
+python -m computesdk.harbor_watch jobs/<job> --budget 5 --stop-pid <harbor pid>   # stops the job at 90% of the budget
+```
+
 ## Development
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents,deepagents]" langchain-tests
+python -m venv .venv && .venv/bin/pip install -e ".[dev,openai-agents,deepagents,harbor]" langchain-tests
 .venv/bin/ruff check computesdk tests && .venv/bin/mypy computesdk
 COMPUTESDK_API_KEY=... .venv/bin/pytest   # live tests create and destroy real sandboxes
 ```

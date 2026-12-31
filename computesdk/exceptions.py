@@ -41,11 +41,15 @@ class ComputeError(Exception):
 
 
 class ClientError(ComputeError):
-    """An error raised by the client before or instead of an API call."""
+    """An error raised by the client before or instead of an API call.
 
-    def __init__(self, code: str, message: str) -> None:
+    ``sandbox_id`` names the sandbox a create may have left behind, when the platform reported one.
+    """
+
+    def __init__(self, code: str, message: str, *, sandbox_id: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.sandbox_id = sandbox_id
 
 
 class ApiError(ComputeError):

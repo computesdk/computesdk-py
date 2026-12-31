@@ -45,6 +45,9 @@ class CommandResult:
     exit_code: int
     duration_ms: int
     command_id: str | None = None
+    timed_out: bool = False
+    truncated: bool = False
+    """The platform kept only the end of stdout or stderr."""
 
     @property
     def ok(self) -> bool:
@@ -58,6 +61,8 @@ class CommandResult:
             exit_code=int(data.get("exitCode", -1)),
             duration_ms=int(data.get("durationMs") or 0),
             command_id=data.get("commandId"),
+            timed_out=bool(data.get("timedOut")),
+            truncated=bool(data.get("truncated")),
         )
 
 

@@ -306,6 +306,8 @@ class Sandbox:
                     exit_code=int(data.get("exitCode", -1)),
                     duration_ms=int(data.get("durationMs") or 0),
                     command_id=data.get("commandId"),
+                    timed_out=bool(data.get("timedOut")),
+                    truncated=bool(data.get("truncated")),
                 )
             elif event == "error":
                 raise ApiError(500, str(data.get("error") or data.get("message") or "command failed"), data)
@@ -378,6 +380,18 @@ class Sandbox:
 
     async def refresh(self) -> SandboxInfo:
         data = await self._client.get(f"{SANDBOXES}/{self.id}")
+        self.info = SandboxInfo.from_api(data["sandbox"])
+        return self.info
+
+    async def extend(self, timeout: float) -> SandboxInfo:
+        """Set the sandbox's lifetime to ``timeout`` seconds counted from its creation.
+
+        A shorter lifetime than the current one changes nothing. Raises ``ApiError`` with code
+        ``extend_unsupported`` where the provider can't extend a running sandbox.
+        """
+        data = await self._client.post(
+            f"{SANDBOXES}/{self.id}/extend", {"timeoutMs": int(timeout * 1000)}, idempotent=True
+        )
         self.info = SandboxInfo.from_api(data["sandbox"])
         return self.info
 
