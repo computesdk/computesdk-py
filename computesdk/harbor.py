@@ -415,7 +415,12 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             raise
         except BaseException:
             self._creating = None
-            if self._compute is not None and self._compute_key is not None and not self._unsettled:
+            if (
+                self._compute is not None
+                and self._compute_key is not None
+                and not self._unsettled
+                and self._sandbox is None
+            ):
                 await _release_compute(self._compute_key, self._compute)
                 self._compute = None
                 self._compute_key = None
@@ -628,7 +633,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "failing over to a root-capable provider"
             )
             return True
-        if need_workdir and pwd.startswith("/") and pwd != "/":
+        if need_workdir and pwd.startswith("/") and pwd != "/" and not (uid_str == "0" and pwd == "/root"):
             self._image_workdir = pwd
         return False
 
@@ -1401,13 +1406,37 @@ class _Compose(DinDComposeOps):
             )
             self._check_build(result, f"log in to registry {registry}")
 
+    def _validate_no_network_services(self) -> None:
+        compose_paths = [
+            self._env.environment_dir / COMPOSE_FILE_NAME,
+            *self._env.extra_docker_compose_paths,
+        ]
+        for path in compose_paths:
+            if not path.is_file():
+                continue
+            try:
+                data = yaml.safe_load(path.read_text())
+            except Exception:
+                continue
+            services = data.get("services") if isinstance(data, dict) else None
+            if not isinstance(services, dict):
+                continue
+            for name, svc in services.items():
+                if isinstance(svc, dict) and str(svc.get("network_mode") or "").strip().lower() == "host":
+                    raise ValueError(
+                        f"ComputeSDK cannot enforce NO_NETWORK for Compose service {name!r} with network_mode: host"
+                    )
+
     async def apply_network_policy(self, network_policy: NetworkPolicy) -> None:
         # Block external egress from all Docker bridge interfaces via DOCKER-USER while keeping
         # inter-service container traffic and the DinD host's own provider agent unaffected.
         if network_policy.network_mode == NetworkMode.NO_NETWORK:
+            self._validate_no_network_services()
             cmd = (
                 "set -e; "
                 "uplink=$(ip route show default 2>/dev/null "
+                "| awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'); "
+                "uplink6=$(ip -6 route show default 2>/dev/null "
                 "| awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'); "
                 "(iptables -N HARBOR-EGRESS 2>/dev/null || iptables -F HARBOR-EGRESS) && "
                 "iptables -A HARBOR-EGRESS -i br-+ ! -o br-+ -j DROP && "
@@ -1418,7 +1447,7 @@ class _Compose(DinDComposeOps):
                 "(ip6tables -N HARBOR-EGRESS 2>/dev/null || ip6tables -F HARBOR-EGRESS) && "
                 "ip6tables -A HARBOR-EGRESS -i br-+ ! -o br-+ -j DROP && "
                 "ip6tables -A HARBOR-EGRESS -i docker0 ! -o docker0 -j DROP && "
-                '(test -z "$uplink" || ip6tables -A HARBOR-EGRESS ! -i "$uplink" -o "$uplink" -j DROP) && '
+                '(test -z "$uplink6" || ip6tables -A HARBOR-EGRESS ! -i "$uplink6" -o "$uplink6" -j DROP) && '
                 "(ip6tables -C DOCKER-USER -j HARBOR-EGRESS 2>/dev/null "
                 "|| ip6tables -I DOCKER-USER 1 -j HARBOR-EGRESS); "
                 "fi"

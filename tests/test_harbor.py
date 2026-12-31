@@ -918,10 +918,23 @@ async def test_compose_dynamic_network_policy_blocks_and_restores_egress(
     assert "set -e;" in egress_cmd and " && " in egress_cmd
     assert "ip6tables" in egress_cmd
     assert '! -i "$uplink" -o "$uplink" -j DROP' in egress_cmd
+    assert "uplink6=$(ip -6 route show default" in egress_cmd
+    assert '! -i "$uplink6" -o "$uplink6" -j DROP' in egress_cmd
 
     await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
     assert any("iptables -D DOCKER-USER -j HARBOR-EGRESS" in call["command"] for call in platform.commands)
     await env.stop(delete=True)
+
+    # Compose services with network_mode: host bypass DOCKER-USER and must be refused under NO_NETWORK.
+    host_dir = tmp_path / "host-net"
+    host_dir.mkdir()
+    host_env = environment(host_dir, compose=True, network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    (host_dir / "environment/docker-compose.yaml").write_text(
+        "services:\n  main:\n    image: org/app\n    network_mode: host\n"
+    )
+    with pytest.raises(ValueError, match="network_mode: host"):
+        await host_env.start(force_build=False)
+    await host_env.stop(delete=True)
 
 
 def test_resource_capabilities_match_platform_contract() -> None:
@@ -1304,8 +1317,34 @@ async def test_image_probe_skips_second_image_user_provider_and_keeps_home_workd
     await env.start(force_build=False)
     # Second daytona entry must be skipped after first detects non-root user (N5).
     assert [c["provider"] for c in platform.creates] == ["daytona", "modal"]
-    assert env._image_workdir == "/root"
+    # Root shell defaulting to /root must not be mistaken for an explicit image WORKDIR.
+    assert env._image_workdir is None
     await env.stop(delete=True)
+
+
+async def test_failed_probe_after_sandbox_created_keeps_compute_for_stop_cleanup(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path)
+    (tmp_path / "environment/Dockerfile").unlink()
+    env = type(env)(
+        environment_dir=env.environment_dir,
+        environment_name="task",
+        session_id="trial-1",
+        trial_paths=env.trial_paths,
+        task_env_config=env.task_env_config,
+    )
+
+    async def boom_probe(sandbox: Any, provider: str) -> bool:
+        raise RuntimeError("probe exploded")
+
+    env._probe_image_identity = boom_probe  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="probe exploded"):
+        await env.start(force_build=False)
+    assert env._sandbox is not None
+    assert env._compute is not None
+    await env.stop(delete=True)
+    assert platform.destroyed == ["sb"]
 
 
 async def test_shared_compute_client_pool_reuses_and_closes(tmp_path: Path, platform: FakePlatform) -> None:
