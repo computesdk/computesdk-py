@@ -129,7 +129,10 @@ class PlatformClient:
         if config.org:
             headers["x-org-slug"] = config.org
         self._owns_http = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0))
+        self._http = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(60.0, connect=15.0),
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=100),
+        )
         self._headers = headers
 
     async def aclose(self) -> None:
@@ -206,30 +209,40 @@ class PlatformClient:
     ) -> AsyncIterator[tuple[str, Any]]:
         """POST and yield ``(event, data)`` pairs from a named-event SSE response."""
         headers = {**self._headers, "accept": "text/event-stream"}
-        # Not retried: the command may already be running.
-        try:
-            async with self._http.stream(
-                "POST",
-                self._url(path),
-                json=json_body,
-                headers=headers,
-                timeout=httpx.Timeout(timeout, connect=15.0) if timeout else httpx.USE_CLIENT_DEFAULT,
-            ) as response:
-                if response.status_code >= 300:
-                    await response.aread()
-                    raise _error_from_response(response)
-                event = "message"
-                data_lines: list[str] = []
-                async for line in response.aiter_lines():
-                    if line == "":
-                        if data_lines:
-                            yield event, json.loads("\n".join(data_lines))
-                        event, data_lines = "message", []
-                    elif line.startswith("event:"):
-                        event = line[6:].strip()
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].removeprefix(" "))
-                if data_lines:
-                    yield event, json.loads("\n".join(data_lines))
-        except httpx.TransportError as exc:
-            raise ClientError("network_error", f"POST {path} stream failed: {exc}") from exc
+        rate_limit_retries = 0
+        while True:
+            try:
+                async with self._http.stream(
+                    "POST",
+                    self._url(path),
+                    json=json_body,
+                    headers=headers,
+                    timeout=httpx.Timeout(timeout, connect=15.0) if timeout else httpx.USE_CLIENT_DEFAULT,
+                ) as response:
+                    if response.status_code == 429 and rate_limit_retries < _MAX_RATE_LIMIT_RETRIES:
+                        await response.aread()
+                        rate_limit_retries += 1
+                        delay = _retry_after_seconds(response)
+                        await asyncio.sleep(
+                            min(delay if delay is not None else 2.0**rate_limit_retries, 30.0) + random.random() / 4
+                        )
+                        continue
+                    if response.status_code >= 300:
+                        await response.aread()
+                        raise _error_from_response(response)
+                    event = "message"
+                    data_lines: list[str] = []
+                    async for line in response.aiter_lines():
+                        if line == "":
+                            if data_lines:
+                                yield event, json.loads("\n".join(data_lines))
+                            event, data_lines = "message", []
+                        elif line.startswith("event:"):
+                            event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].removeprefix(" "))
+                    if data_lines:
+                        yield event, json.loads("\n".join(data_lines))
+                    return
+            except httpx.TransportError as exc:
+                raise ClientError("network_error", f"POST {path} stream failed: {exc}") from exc

@@ -905,35 +905,28 @@ async def test_dynamic_network_policy_switches_public_and_offline(tmp_path: Path
     await env.stop(delete=True)
 
 
-async def test_compose_dynamic_network_policy_disconnects_and_reconnects(
+async def test_compose_dynamic_network_policy_blocks_and_restores_egress(
     tmp_path: Path, platform: FakePlatform
 ) -> None:
-    env = environment(tmp_path, compose=True)
+    env = environment(tmp_path, compose=True, network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
     await env.start(force_build=False)
-    platform.replies = [
-        ("ps -q main", httpx.Response(200, json={"stdout": "cid123\n", "stderr": "", "exitCode": 0})),
-        ("docker inspect", httpx.Response(200, json={"stdout": "harbor_default \n", "stderr": "", "exitCode": 0})),
-        ("network disconnect", httpx.Response(200, json={"stdout": "", "stderr": "", "exitCode": 0})),
-    ]
-    await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
-    assert any("docker network disconnect harbor_default cid123" in call["command"] for call in platform.commands)
+    commands = [call["command"] for call in platform.commands]
+    egress_idx = next(i for i, cmd in enumerate(commands) if "HARBOR-EGRESS" in cmd and "-j DROP" in cmd)
+    up_idx = next(i for i, cmd in enumerate(commands) if "up -d --no-build" in cmd)
+    assert egress_idx < up_idx
 
-    platform.replies = [
-        ("ps -q main", httpx.Response(200, json={"stdout": "cid123\n", "stderr": "", "exitCode": 0})),
-        ("network connect", httpx.Response(200, json={"stdout": "", "stderr": "", "exitCode": 0})),
-    ]
     await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
-    assert any("docker network connect harbor_default cid123" in call["command"] for call in platform.commands)
+    assert any("iptables -D DOCKER-USER -j HARBOR-EGRESS" in call["command"] for call in platform.commands)
     await env.stop(delete=True)
 
 
-def test_resource_capabilities_include_requests_and_limits() -> None:
+def test_resource_capabilities_match_platform_contract() -> None:
     caps = ComputeSDKEnvironment.resource_capabilities()
     assert (caps.cpu_limit, caps.cpu_request, caps.memory_limit, caps.memory_request, caps.fractional_cpus) == (
         True,
+        False,
         True,
-        True,
-        True,
+        False,
         True,
     )
 
@@ -960,17 +953,34 @@ async def test_sdk_options_snapshot_secrets_region_and_context_id(tmp_path: Path
     await env.stop(delete=True)
 
 
-async def test_compose_interpolates_referenced_os_environ(
+async def test_compose_interpolates_referenced_os_environ_safely(
     tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HOST_TOKEN", "from-host")
+    monkeypatch.setenv("HOST_TOKEN", "from-host-secret")
+    monkeypatch.setenv("ALT_VAR", "alt-value")
+    monkeypatch.setenv("COMMENT_SECRET", "do-not-leak-comment")
+    monkeypatch.setenv("ESCAPED_SECRET", "do-not-leak-escaped")
+    monkeypatch.setenv("COMPUTESDK_API_KEY", "csdk-platform-key")
     env = environment(tmp_path, compose=True)
     (tmp_path / "environment/docker-compose.yaml").write_text(
-        "services:\n  api:\n    image: org/api\n    environment:\n      - TOKEN=${HOST_TOKEN}\n"
+        "# $COMMENT_SECRET\n"
+        "services:\n"
+        "  api:\n"
+        "    image: org/api\n"
+        "    command: sh -c 'echo $$ESCAPED_SECRET'\n"
+        "    environment:\n"
+        "      - TOKEN=${HOST_TOKEN}\n"
+        "      - ALT=${ALT_VAR-default}\n"
+        "      - KEY=$COMPUTESDK_API_KEY\n"
     )
     await env.start(force_build=False)
     up = next(call for call in platform.commands if "up -d" in call["command"])
-    assert up["env"]["HOST_TOKEN"] == "from-host"
+    assert up["env"]["HOST_TOKEN"] == "from-host-secret"
+    assert up["env"]["ALT_VAR"] == "alt-value"
+    assert "COMMENT_SECRET" not in up["env"]
+    assert "ESCAPED_SECRET" not in up["env"]
+    assert "COMPUTESDK_API_KEY" not in up["env"]
+    assert "from-host-secret" in env._log._secrets
     await env.stop(delete=True)
 
 
@@ -989,12 +999,21 @@ async def test_image_user_probe_fails_over_from_daytona_without_dockerfile(
     platform.replies = [
         (
             "id -u;",
-            httpx.Response(200, json={"stdout": "1000\nagent\n/home/agent\n/workspace\n", "stderr": "", "exitCode": 0}),
-        )
+            httpx.Response(
+                200, json={"stdout": "1000\nagent\n/home/agent\n/home/agent\n", "stderr": "", "exitCode": 0}
+            ),
+        ),
+        (
+            "id -u;",
+            httpx.Response(200, json={"stdout": "0\nroot\n/root\n/workspace\n", "stderr": "", "exitCode": 0}),
+        ),
     ]
     await env.start(force_build=False)
     assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
     assert platform.destroyed == ["sb"]
+    # Both the failover sandbox and the final sandbox are logged for spend accounting.
+    events = [json.loads(line) for line in (tmp_path / "trial/computesdk/events.jsonl").read_text().splitlines()]
+    assert len([e for e in events if e.get("event") == "sandbox_created"]) == 2
     await env.exec("true", timeout_sec=5)
     assert "u=agent" in platform.commands[-1]["command"]
     assert platform.commands[-1]["cwd"] == "/workspace"
@@ -1035,19 +1054,181 @@ async def test_user_bind_mount_uploads_and_rejects_missing_source(tmp_path: Path
     await env.stop(delete=True)
 
 
-async def test_registry_auth_runs_docker_login_in_dind(tmp_path: Path, platform: FakePlatform) -> None:
-    env = environment(tmp_path, compose=True, registry_auth={"ghcr.io": "octocat:ghp_secret"})
+async def test_registry_auth_redacts_secrets_and_supports_env_ref(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GHCR_CREDS", "octocat:ghp_env_secret_999")
+    docker_cfg = tmp_path / "docker-config.json"
+    raw_auth = base64.b64encode(b"user:cfg_secret_777").decode()
+    docker_cfg.write_text(json.dumps({"auths": {"quay.io": {"auth": raw_auth}}}))
+    env = environment(
+        tmp_path,
+        compose=True,
+        registry_auth={"ghcr.io": "env:GHCR_CREDS", "docker.io": "bob:literal_secret_888"},
+        docker_config_path=str(docker_cfg),
+    )
+    assert "ghp_env_secret_999" in env._log._secrets
+    assert "literal_secret_888" in env._log._secrets
+    assert raw_auth in env._log._secrets
+    assert "cfg_secret_777" in env._log._secrets
     await env.start(force_build=False)
-    login = next(call for call in platform.commands if "docker login" in call["command"])
-    assert "ghp_secret" not in login["command"]
-    assert login["env"]["HARBOR_REG_PASS"] == "ghp_secret"
-    assert "ghp_secret" not in (tmp_path / "trial/computesdk/events.jsonl").read_text()
+    logins = [call for call in platform.commands if "docker login" in call["command"]]
+    assert len(logins) == 2
+    assert {call["env"]["HARBOR_REG_PASS"] for call in logins} == {"ghp_env_secret_999", "literal_secret_888"}
+    trace = (tmp_path / "trial/computesdk/events.jsonl").read_text()
+    assert "ghp_env_secret_999" not in trace
+    assert "literal_secret_888" not in trace
+    assert "cfg_secret_777" not in trace
     await env.stop(delete=True)
 
 
-def test_as_user_includes_chroot_userspec_fallback() -> None:
+async def test_compose_main_override_without_image_or_build_uses_dockerfile(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, compose=True, image=None)
+    (tmp_path / "environment/docker-compose.yaml").write_text(
+        "services:\n  main:\n    depends_on:\n      - api\n  api:\n    image: alpine:3.21\n"
+    )
+    await env.start(force_build=False)
+    build = next(call["command"] for call in platform.commands if " build" in call["command"])
+    assert "docker-compose-build.yaml" in build
+    assert "docker-compose-keepalive.json" not in build
+    await env.stop(delete=True)
+
+
+async def test_detached_streaming_drains_large_output_and_preserves_split_utf8(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harbor_module, "_WATCH_CHUNK_BYTES", 4)
+    env = environment(tmp_path, uncapped_output=True)
+    await env.start(force_build=False)
+    received: list[str] = []
+
+    async def on_chunk(text: str, stream: str) -> None:
+        if stream == "stdout":
+            received.append(text)
+
+    monkeypatch.setattr(env, "_output_callback", lambda: on_chunk)
+    payload = b"ab\xf0\x9f\x98\x80cd"  # 4-byte emoji split across 4-byte chunk boundary!
+    c1 = base64.b64encode(payload[:4]).decode()
+    c2 = base64.b64encode(payload[4:]).decode()
+    platform.replies = [
+        ("setsid", httpx.Response(200, json={"exitCode": 0})),
+        (".exit", httpx.Response(200, json={"exitCode": 0, "stdout": "0\n"})),
+        ("tail -c +1", httpx.Response(200, json={"exitCode": 0, "stdout": c1})),
+        ("tail -c +5", httpx.Response(200, json={"exitCode": 0, "stdout": c2})),
+        ("tail -c +9", httpx.Response(200, json={"exitCode": 0, "stdout": ""})),
+        ("tail -c +1", httpx.Response(200, json={"exitCode": 0, "stdout": ""})),
+        (".out", httpx.Response(200, json={"exitCode": 0, "stdout": f"{len(payload)}\n/tmp/part"})),
+        (".err", httpx.Response(200, json={"exitCode": 0, "stdout": "0\n"})),
+    ]
+    platform.files["/tmp/part"] = base64.b64encode(payload).decode()
+    result = await env.exec("echo emoji", timeout_sec=5)
+    assert result.stdout == "ab\U0001f600cd"
+    assert "".join(received) == "ab\U0001f600cd"
+    await env.stop(delete=True)
+
+
+async def test_transient_create_503_and_404_exec_map_to_runtime_request_error(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_POLL_S", 0.001)
+
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_seconds: float) -> None:
+        await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    pool_before = len(harbor_module._CLIENT_POOL)
+    platform.create_errors["daytona"] = httpx.Response(503, json={"error": "overloaded"})
+    platform.create_errors["modal"] = httpx.Response(503, json={"error": "overloaded"})
+    env = environment(tmp_path, watch_interval_sec=0, lease_sec=0)
+    with pytest.raises(RuntimeRequestError):
+        await env.start(force_build=False)
+    assert len(harbor_module._CLIENT_POOL) == pool_before
+
+    platform.create_errors.clear()
+    env2 = environment(tmp_path / "t2", watch_interval_sec=0, lease_sec=0)
+    await env2.start(force_build=False)
+    platform.replies = [("cmd", httpx.Response(404, json={"error": "sandbox not found"}))]
+    with pytest.raises(RuntimeRequestError):
+        await env2.exec("cmd", timeout_sec=5)
+    platform.file_errors = [httpx.Response(500, json={"error": "io error"})] * 4
+    with pytest.raises(RuntimeRequestError):
+        await env2._write_bytes(b"abc", "/tmp/x")
+    await env2.stop(delete=True)
+
+
+async def test_mounts_allow_compose_volumes_and_enforce_single_container_read_only(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    compose_env = environment(
+        tmp_path / "c",
+        compose=True,
+        mounts=[{"type": "volume", "source": "cache_vol", "target": "/cache"}],
+    )
+    await compose_env.start(force_build=False)
+    await compose_env.stop(delete=True)
+
+    src = tmp_path / "ro.txt"
+    src.write_text("readonly")
+    ro_env = environment(
+        tmp_path / "ro",
+        mounts=[{"type": "bind", "source": str(src), "target": "/mnt/ro.txt", "read_only": True}],
+    )
+    await ro_env.start(force_build=False)
+    assert any("chmod -R a-w /mnt/ro.txt" in call["command"] for call in platform.commands)
+    await ro_env.stop(delete=True)
+
+
+async def test_force_build_respects_snapshot_id(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, image=None, snapshot_id="snap-999")
+    await env.start(force_build=True)
+    assert platform.creates[0]["snapshotId"] == "snap-999"
+    assert env._compose is None
+    await env.stop(delete=True)
+
+
+def test_as_user_includes_chroot_userspec_fallback_preserving_cwd() -> None:
     wrapped = _as_user("id", "1000:1000", keep_home=False)
     assert 'chroot --userspec="$uid:$gid"' in wrapped
+    assert 'cd "$1"' in wrapped
+
+
+def test_shared_client_has_unbounded_connection_pool() -> None:
+    client = Compute(api_key="test-key")
+    max_conn = client._client._http._transport._pool._max_connections  # type: ignore[union-attr]
+    assert max_conn is None or max_conn >= 1000
+
+
+async def test_cancel_during_image_probe_destroys_sandbox(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    (tmp_path / "environment/Dockerfile").unlink()
+    env = type(env)(
+        environment_dir=env.environment_dir,
+        environment_name="task",
+        session_id="trial-1",
+        trial_paths=env.trial_paths,
+        task_env_config=env.task_env_config,
+    )
+    gate = asyncio.Event()
+    orig_probe = env._probe_image_identity
+
+    async def slow_probe(sandbox: Any, provider: str) -> bool:
+        gate.set()
+        await asyncio.sleep(0.05)
+        return await orig_probe(sandbox, provider)
+
+    env._probe_image_identity = slow_probe  # type: ignore[method-assign]
+    task = asyncio.create_task(env.start(force_build=False))
+    await gate.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await env.stop(delete=True)
+    assert platform.destroyed == ["sb"]
 
 
 async def test_shared_compute_client_pool_reuses_and_closes(tmp_path: Path, platform: FakePlatform) -> None:

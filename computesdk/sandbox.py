@@ -307,6 +307,7 @@ class Sandbox:
                     duration_ms=int(data.get("durationMs") or 0),
                     command_id=data.get("commandId"),
                     timed_out=bool(data.get("timedOut")),
+                    truncated=bool(data.get("truncated")),
                 )
             elif event == "error":
                 raise ApiError(500, str(data.get("error") or data.get("message") or "command failed"), data)
