@@ -14,13 +14,23 @@ import pytest
 
 pytest.importorskip("harbor")
 
-from harbor.environments.base import ExecResult, ServiceOperationsUnsupportedError  # noqa: E402
+from harbor.environments.base import (  # noqa: E402
+    ExecResult,
+    SandboxBuildFailedError,
+    ServiceOperationsUnsupportedError,
+)
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy  # noqa: E402
 from harbor.models.trial.paths import TrialPaths  # noqa: E402
 
 import computesdk.harbor as harbor_module  # noqa: E402
-from computesdk import ApiError, ClientError, Compute  # noqa: E402
-from computesdk.harbor import ComputeSDKEnvironment, _parse_dockerfile_user  # noqa: E402
+from computesdk import Compute  # noqa: E402
+from computesdk.harbor import (  # noqa: E402
+    ComputeSDKEnvironment,
+    RuntimeRequestError,
+    SandboxLikelyOutOfMemoryError,
+    _as_user,
+    _parse_dockerfile_user,
+)
 from computesdk.harbor_watch import EventLog, read_trial  # noqa: E402
 
 
@@ -114,7 +124,7 @@ def platform(monkeypatch: pytest.MonkeyPatch) -> FakePlatform:
 
 def environment(tmp_path: Path, *, compose: bool = False, image: str | None = "org/task:1", **options: Any) -> Any:
     directory = tmp_path / "environment"
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / "Dockerfile").write_text("FROM scratch\nWORKDIR /app\n")
     if compose:
         (directory / "docker-compose.yaml").write_text("services: {api: {image: org/api}}\n")
@@ -232,7 +242,7 @@ async def test_unresolved_create_without_a_lease_is_not_tried_elsewhere(
     monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
     platform.create_errors["daytona"] = refused_create()[1]
     env = environment(tmp_path, lease_sec=0)
-    with pytest.raises(ClientError, match="did not settle"):
+    with pytest.raises(RuntimeRequestError, match="did not settle"):
         await env.start(force_build=False)
     assert {create["provider"] for create in platform.creates} == {"daytona"}
 
@@ -472,7 +482,7 @@ async def test_stop_waits_for_a_slow_destroy(
 async def test_compose_tasks_only_use_compose_providers(tmp_path: Path, platform: FakePlatform) -> None:
     platform.create_errors["daytona"] = httpx.Response(400, json={"error": "no capacity"})
     env = environment(tmp_path, compose=True)
-    with pytest.raises(RuntimeError, match="no capacity"):
+    with pytest.raises(SandboxBuildFailedError, match="no capacity"):
         await env.start(force_build=False)
     assert [(create["provider"], create["image"]) for create in platform.creates] == [("daytona", "docker:28.3.3-dind")]
 
@@ -480,7 +490,7 @@ async def test_compose_tasks_only_use_compose_providers(tmp_path: Path, platform
 async def test_failed_setup_destroys_the_sandbox(tmp_path: Path, platform: FakePlatform) -> None:
     platform.exit_codes["compose"] = 1
     env = environment(tmp_path, compose=True)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SandboxBuildFailedError):
         await env.start(force_build=False)
     assert platform.destroyed == ["sb"]
 
@@ -548,7 +558,7 @@ async def test_server_error_after_the_timeout_is_a_timeout(tmp_path: Path, platf
     platform.replies = [("make", httpx.Response(500, json={"error": "Deadline exceeded"}))]
     assert (await env._sandbox_exec("make", shell="sh", timeout_sec=0.01)).return_code == 124
     platform.replies = [("make", httpx.Response(500, json={"error": "boom"}))]
-    with pytest.raises(ApiError):
+    with pytest.raises(RuntimeRequestError):
         await env.exec("make", timeout_sec=5)
 
 
@@ -840,18 +850,242 @@ def test_fractional_cpus_are_accepted() -> None:
 
 async def test_compose_file_may_name_the_main_image(tmp_path: Path, platform: FakePlatform) -> None:
     env = environment(tmp_path, compose=True, image=None)
+    (tmp_path / "environment/docker-compose.yaml").write_text(
+        "services:\n  main:\n    image: org/main\n  api:\n    image: org/api\n"
+    )
     env.task_env_config.workdir = "/work"
     await env.start(force_build=False)
     up = next(call["command"] for call in platform.commands if "up -d" in call["command"])
     assert "docker-compose-prebuilt" not in up
+    assert "docker-compose-resources.json" in up
     assert up.index("docker-compose-keepalive.json") < up.index("environment/docker-compose.yaml")
     assert up.index("environment/docker-compose.yaml") < up.index("docker-compose-mounts.json")
     assert any("mkdir -p /work" in call["command"] for call in platform.commands)
 
 
-def test_requires_a_prebuilt_image(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="prebuilt images only"):
-        environment(tmp_path, image=None)
+async def test_dockerfile_only_task_builds_in_dind(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, image=None)
+    await env.start(force_build=False)
+    assert platform.creates[0]["image"] == "docker:28.3.3-dind"
+    build = next(call["command"] for call in platform.commands if " build" in call["command"])
+    assert "docker-compose-build.yaml" in build
+    assert "docker-compose-resources.json" in build
+    await env.stop(delete=True)
+
+
+async def test_compose_build_service_runs_build_and_ignore_buildable_pull(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, compose=True, image=None)
+    (tmp_path / "environment/docker-compose.yaml").write_text("services:\n  main:\n    build: .\n")
+    await env.start(force_build=False)
+    commands = [call["command"] for call in platform.commands]
+    build_idx = next(i for i, cmd in enumerate(commands) if " build" in cmd)
+    pull_idx = next(i for i, cmd in enumerate(commands) if "--ignore-buildable" in cmd)
+    up_idx = next(i for i, cmd in enumerate(commands) if " up -d --no-build" in cmd)
+    assert build_idx < pull_idx < up_idx
+    await env.stop(delete=True)
+
+
+async def test_dynamic_network_policy_switches_public_and_offline(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    assert env.capabilities.dynamic_network_policy
+    await env.start(force_build=False)
+    await env.exec("true", timeout_sec=5)
+    assert not platform.commands[-1]["command"].startswith("nsenter --net=")
+
+    await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    assert any("unshare --net=" in call["command"] for call in platform.commands)
+    await env.exec("true", timeout_sec=5)
+    assert platform.commands[-1]["command"].startswith("nsenter --net=")
+
+    await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
+    await env.exec("true", timeout_sec=5)
+    assert not platform.commands[-1]["command"].startswith("nsenter --net=")
+    await env.stop(delete=True)
+
+
+async def test_compose_dynamic_network_policy_disconnects_and_reconnects(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, compose=True)
+    await env.start(force_build=False)
+    platform.replies = [
+        ("ps -q main", httpx.Response(200, json={"stdout": "cid123\n", "stderr": "", "exitCode": 0})),
+        ("docker inspect", httpx.Response(200, json={"stdout": "harbor_default \n", "stderr": "", "exitCode": 0})),
+        ("network disconnect", httpx.Response(200, json={"stdout": "", "stderr": "", "exitCode": 0})),
+    ]
+    await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
+    assert any("docker network disconnect harbor_default cid123" in call["command"] for call in platform.commands)
+
+    platform.replies = [
+        ("ps -q main", httpx.Response(200, json={"stdout": "cid123\n", "stderr": "", "exitCode": 0})),
+        ("network connect", httpx.Response(200, json={"stdout": "", "stderr": "", "exitCode": 0})),
+    ]
+    await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
+    assert any("docker network connect harbor_default cid123" in call["command"] for call in platform.commands)
+    await env.stop(delete=True)
+
+
+def test_resource_capabilities_include_requests_and_limits() -> None:
+    caps = ComputeSDKEnvironment.resource_capabilities()
+    assert (caps.cpu_limit, caps.cpu_request, caps.memory_limit, caps.memory_request, caps.fractional_cpus) == (
+        True,
+        True,
+        True,
+        True,
+        True,
+    )
+
+
+async def test_sdk_options_snapshot_secrets_region_and_context_id(tmp_path: Path, platform: FakePlatform) -> None:
+    import uuid
+
+    ctx = uuid.uuid4()
+    env = environment(
+        tmp_path,
+        image=None,
+        snapshot_id="snap-123",
+        secrets="API_KEY, OTHER_KEY",
+        region_class="us-east",
+    )
+    env.context_id = ctx
+    await env.start(force_build=False)
+    create = platform.creates[0]
+    assert create["snapshotId"] == "snap-123"
+    assert "image" not in create
+    assert create["secrets"] == ["API_KEY", "OTHER_KEY"]
+    assert create["regionClass"] == "us-east"
+    assert create["label"] == f"harbor:trial-1:{ctx}"
+    await env.stop(delete=True)
+
+
+async def test_compose_interpolates_referenced_os_environ(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOST_TOKEN", "from-host")
+    env = environment(tmp_path, compose=True)
+    (tmp_path / "environment/docker-compose.yaml").write_text(
+        "services:\n  api:\n    image: org/api\n    environment:\n      - TOKEN=${HOST_TOKEN}\n"
+    )
+    await env.start(force_build=False)
+    up = next(call for call in platform.commands if "up -d" in call["command"])
+    assert up["env"]["HOST_TOKEN"] == "from-host"
+    await env.stop(delete=True)
+
+
+async def test_image_user_probe_fails_over_from_daytona_without_dockerfile(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path)
+    (tmp_path / "environment/Dockerfile").unlink()
+    env = type(env)(
+        environment_dir=env.environment_dir,
+        environment_name="task",
+        session_id="trial-1",
+        trial_paths=env.trial_paths,
+        task_env_config=env.task_env_config,
+    )
+    platform.replies = [
+        (
+            "id -u;",
+            httpx.Response(200, json={"stdout": "1000\nagent\n/home/agent\n/workspace\n", "stderr": "", "exitCode": 0}),
+        )
+    ]
+    await env.start(force_build=False)
+    assert [create["provider"] for create in platform.creates] == ["daytona", "modal"]
+    assert platform.destroyed == ["sb"]
+    await env.exec("true", timeout_sec=5)
+    assert "u=agent" in platform.commands[-1]["command"]
+    assert platform.commands[-1]["cwd"] == "/workspace"
+    await env.stop(delete=True)
+
+
+async def test_oom_error_is_mapped_to_sandbox_likely_oom(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path)
+    await env.start(force_build=False)
+    platform.replies = [("train", httpx.Response(500, json={"error": "container OOM killed", "code": "oom_killed"}))]
+    with pytest.raises(SandboxLikelyOutOfMemoryError):
+        await env.exec("train", timeout_sec=5)
+    await env.stop(delete=True)
+
+
+async def test_user_bind_mount_uploads_and_rejects_missing_source(tmp_path: Path, platform: FakePlatform) -> None:
+    missing = environment(
+        tmp_path,
+        mounts=[{"type": "bind", "source": str(tmp_path / "does-not-exist"), "target": "/mnt/x"}],
+    )
+    with pytest.raises(ValueError, match="does not exist"):
+        await missing.start(force_build=False)
+
+    src = tmp_path / "data.txt"
+    src.write_text("hello")
+    env = environment(
+        tmp_path,
+        mounts=[{"type": "bind", "source": str(src), "target": "/mnt/data.txt"}],
+    )
+    await env.start(force_build=False)
+    assert any("> /mnt/data.txt" in call["command"] for call in platform.commands)
+    assert not any(
+        "mkdir -p" in call["command"]
+        and "> /mnt/data.txt" not in call["command"]
+        and "/mnt/data.txt" in call["command"]
+        for call in platform.commands
+    )
+    await env.stop(delete=True)
+
+
+async def test_registry_auth_runs_docker_login_in_dind(tmp_path: Path, platform: FakePlatform) -> None:
+    env = environment(tmp_path, compose=True, registry_auth={"ghcr.io": "octocat:ghp_secret"})
+    await env.start(force_build=False)
+    login = next(call for call in platform.commands if "docker login" in call["command"])
+    assert "ghp_secret" not in login["command"]
+    assert login["env"]["HARBOR_REG_PASS"] == "ghp_secret"
+    assert "ghp_secret" not in (tmp_path / "trial/computesdk/events.jsonl").read_text()
+    await env.stop(delete=True)
+
+
+def test_as_user_includes_chroot_userspec_fallback() -> None:
+    wrapped = _as_user("id", "1000:1000", keep_home=False)
+    assert 'chroot --userspec="$uid:$gid"' in wrapped
+
+
+async def test_shared_compute_client_pool_reuses_and_closes(tmp_path: Path, platform: FakePlatform) -> None:
+    env1 = environment(tmp_path / "t1")
+    env2 = environment(tmp_path / "t2")
+    await env1.start(force_build=False)
+    await env2.start(force_build=False)
+    assert env1._compute is env2._compute
+    await env1.stop(delete=True)
+    assert not env2._compute._client._http.is_closed
+    await env2.stop(delete=True)
+    assert env2._compute is None
+
+
+async def test_live_output_streaming_and_uncapped_output(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = environment(tmp_path, uncapped_output=True)
+    await env.start(force_build=False)
+    received: list[tuple[str, str]] = []
+
+    async def on_chunk(text: str, stream: str) -> None:
+        received.append((stream, text))
+
+    monkeypatch.setattr(env, "_output_callback", lambda: on_chunk)
+    platform.replies = [
+        ("setsid", httpx.Response(200, json={"exitCode": 0})),
+        (".exit", httpx.Response(200, json={"exitCode": 0, "stdout": "0\n"})),
+        ("tail -c +1", httpx.Response(200, json={"exitCode": 0, "stdout": "aGk="})),
+        ("tail -c +1", httpx.Response(200, json={"exitCode": 0, "stdout": ""})),
+        (".out", httpx.Response(200, json={"exitCode": 0, "stdout": "2\n/tmp/part"})),
+        (".err", httpx.Response(200, json={"exitCode": 0, "stdout": "0\n"})),
+    ]
+    platform.files["/tmp/part"] = "aGk="
+    result = await env.exec("echo hi", timeout_sec=5)
+    assert result.stdout == "hi"
+    assert ("stdout", "hi") in received
+    await env.stop(delete=True)
 
 
 def test_preflight_requires_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -27,8 +27,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 try:
+    import yaml  # type: ignore[import-untyped]
     from harbor.constants import MAIN_SERVICE_NAME
-    from harbor.environments.base import BaseEnvironment, ExecResult
+    from harbor.environments.base import BaseEnvironment, ExecResult, OutputCallback, SandboxBuildFailedError
     from harbor.environments.capabilities import EnvironmentCapabilities, EnvironmentResourceCapabilities
     from harbor.environments.compose_service_ops import ComposeServiceOpsMixin
     from harbor.environments.definition import (
@@ -37,13 +38,17 @@ try:
         effective_exec_cwd,
         parse_dockerfile_workdir,
         require_agent_environment_definition,
+        should_use_prebuilt_docker_image,
     )
     from harbor.environments.dind_compose import DinDComposeOps
     from harbor.environments.docker import (
+        COMPOSE_BUILD_PATH,
         COMPOSE_PREBUILT_PATH,
         ENV_COMPOSE_NAME,
+        RESOURCES_COMPOSE_NAME,
         self_bind_mount,
         write_mounts_compose_file,
+        write_resources_compose_file,
     )
     from harbor.environments.docker.compose_env import (
         ComposeInfraEnvVars,
@@ -58,6 +63,8 @@ try:
         remote_unpack_command,
         tar_pack_succeeded,
     )
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+    from harbor.models.trial.config import ResourceMode
 except ImportError as exc:  # pragma: no cover
     raise ImportError('computesdk.harbor requires Harbor on Python 3.12+: pip install "computesdk[harbor]"') from exc
 
@@ -112,6 +119,48 @@ _SAMPLE_COMMAND = (
     "echo processes $(for p in /proc/[0-9]*/exe; do readlink $p; done 2>/dev/null "
     "| sort | uniq -c | sort -rn | head -n 30)"
 )
+_OOM_ERROR_CODES = frozenset({"oom_killed", "out_of_memory", "memory_limit_exceeded"})
+_OOM_ERROR_PATTERN = re.compile(r"\boom(?:_?killed)?\b|out of memory|memory limit exceeded", re.IGNORECASE)
+_CLIENT_POOL: dict[tuple[int, Any], tuple[Compute, int]] = {}
+
+
+class SandboxLikelyOutOfMemoryError(RuntimeError):
+    """Raised when a sandbox dies or fails due to out-of-memory."""
+
+
+class RuntimeRequestError(RuntimeError):
+    """Raised on transient ComputeSDK transport or platform API failures."""
+
+
+def _acquire_compute() -> tuple[tuple[int, Any], Compute]:
+    key = (id(asyncio.get_running_loop()), Compute)
+    entry = _CLIENT_POOL.get(key)
+    if entry is not None:
+        client, refs = entry
+        _CLIENT_POOL[key] = (client, refs + 1)
+        return key, client
+    client = Compute()
+    _CLIENT_POOL[key] = (client, 1)
+    return key, client
+
+
+async def _release_compute(key: tuple[int, Any], client: Compute) -> None:
+    entry = _CLIENT_POOL.get(key)
+    if entry is None or entry[0] is not client:
+        await client.aclose()
+        return
+    _, refs = entry
+    if refs > 1:
+        _CLIENT_POOL[key] = (client, refs - 1)
+        return
+    _CLIENT_POOL.pop(key, None)
+    await client.aclose()
+
+
+def _is_oom_error(error: Exception) -> bool:
+    if isinstance(error, ApiError) and error.code in _OOM_ERROR_CODES:
+        return True
+    return bool(_OOM_ERROR_PATTERN.search(str(error)))
 
 
 class ComputeSDKOptions(EnvironmentOptions):
@@ -138,6 +187,34 @@ class ComputeSDKOptions(EnvironmentOptions):
         "died does not run on; 0 turns this off.",
     )
     dind_image: str = Field(default="docker:28.3.3-dind", description="Image that hosts Docker Compose tasks.")
+    dockerd_wait_sec: int = Field(
+        default=60, gt=0, description="Seconds to wait for dockerd to start inside a DinD sandbox."
+    )
+    compose_up_timeout_sec: int | None = Field(
+        default=None,
+        gt=0,
+        description="Timeout in seconds for docker compose up (defaults to max(300, build_timeout_sec)).",
+    )
+    snapshot_id: str | None = Field(
+        default=None, description="Platform snapshot ID to boot instead of a container image."
+    )
+    secrets: list[str] = Field(
+        default_factory=list,
+        description="ComputeSDK secret names to inject into the sandbox (comma-separated).",
+    )
+    region_class: str | None = Field(default=None, description="Target region class for sandbox placement.")
+    docker_config_path: str | None = Field(
+        default=None,
+        description="Local Docker config.json to stage into DinD sandboxes for private registry authentication.",
+    )
+    registry_auth: dict[str, str] = Field(
+        default_factory=dict,
+        description="Private registry credentials for DinD docker login (mapping registry host to 'user:password').",
+    )
+    uncapped_output: bool = Field(
+        default=False,
+        description="Capture full stdout/stderr via scratch files on short commands to avoid the 1 MiB platform cap.",
+    )
     watch_interval_sec: float = Field(
         default=15, ge=0, description="Seconds between resource samples and live file copies; 0 turns both off."
     )
@@ -152,7 +229,7 @@ class ComputeSDKOptions(EnvironmentOptions):
     )
     label_prefix: str = Field(default="harbor", description="Sandboxes are labelled <label_prefix>:<session id>.")
 
-    @field_validator("provider_order", "compose_provider_order", "watch_files", mode="before")
+    @field_validator("provider_order", "compose_provider_order", "watch_files", "secrets", mode="before")
     @classmethod
     def _split_commas(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -174,11 +251,18 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
-        return EnvironmentResourceCapabilities(cpu_limit=True, memory_limit=True, fractional_cpus=True)
+        return EnvironmentResourceCapabilities(
+            cpu_limit=True,
+            cpu_request=True,
+            memory_limit=True,
+            memory_request=True,
+            fractional_cpus=True,
+        )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._compute: Compute | None = None
+        self._compute_key: tuple[int, Any] | None = None
         self._unsettled: list[tuple[str, str]] = []
         self._sandbox: Sandbox | None = None
         self._creating: asyncio.Task[Sandbox] | None = None
@@ -186,6 +270,13 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         self._compose = _Compose(self) if self._uses_compose else None
         self._log = EventLog(self.trial_paths.trial_dir, self.session_id)
         self._log.hide_secrets(self._startup_env())
+        if self.options.registry_auth:
+            self._log.hide_secrets(
+                {
+                    f"registry_{i}": creds.partition(":")[2] or creds
+                    for i, creds in enumerate(self.options.registry_auth.values())
+                }
+            )
         self._watching: asyncio.Task[None] | None = None
         self._leasing: asyncio.Task[None] | None = None
         self._lease_ended = asyncio.Event()
@@ -203,27 +294,39 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
 
     @property
     def capabilities(self) -> EnvironmentCapabilities:
-        return EnvironmentCapabilities(docker_compose=True, disable_internet=not self._uses_compose)
+        return EnvironmentCapabilities(
+            docker_compose=True,
+            disable_internet=True,
+            dynamic_network_policy=True,
+        )
+
+    @property
+    def _has_compose_files(self) -> bool:
+        return (self.environment_dir / COMPOSE_FILE_NAME).is_file() or bool(self.extra_docker_compose_paths)
+
+    @property
+    def _needs_dockerfile_build(self) -> bool:
+        return (
+            not self.task_env_config.docker_image
+            and not self.options.snapshot_id
+            and (self.environment_dir / DOCKERFILE_NAME).is_file()
+        )
 
     @property
     def _uses_compose(self) -> bool:
-        return (self.environment_dir / COMPOSE_FILE_NAME).is_file() or bool(self.extra_docker_compose_paths)
+        return self._has_compose_files or self._needs_dockerfile_build
 
     def _validate_definition(self) -> None:
+        if self.options.snapshot_id:
+            return
         require_agent_environment_definition(
             self.environment_dir,
             docker_image=self.task_env_config.docker_image,
             extra_docker_compose_paths=self.extra_docker_compose_paths,
         )
-        # A compose file can name the main service's image itself.
-        if not self.task_env_config.docker_image and not self._uses_compose:
-            raise ValueError(
-                "ComputeSDK runs prebuilt images only. Set [environment].docker_image in task.toml "
-                "to an image the provider can pull."
-            )
 
     def _compose_service_transport(self, service: str | None) -> _Compose:
-        if self._compose is None:
+        if self._compose is None or not self._has_compose_files:
             raise self._compose_unsupported(service)
         return self._compose
 
@@ -235,8 +338,13 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     # -- lifecycle --
 
     async def start(self, force_build: bool) -> None:
-        if force_build:
-            self.logger.warning("ComputeSDK runs prebuilt images; ignoring force_build.")
+        self._validate_user_mounts()
+        if force_build and self._compose is None and (self.environment_dir / DOCKERFILE_NAME).is_file():
+            self._compose = _Compose(self)
+            self._image_user = None
+            self._image_home = None
+        elif force_build and self._compose is None:
+            self.logger.warning("ComputeSDK has no Dockerfile to rebuild; ignoring force_build.")
         # Harbor cancels start() when it takes too long. The create keeps going so stop() can
         # destroy the sandbox instead of leaking it.
         self._stopping = False
@@ -254,39 +362,85 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             if self.options.watch_interval_sec:
                 self._watching = asyncio.create_task(self._watch())
             if self._compose is not None:
-                await self._compose.start()
+                await self._compose.start(force_build=force_build)
                 # Harbor skips this unless extra compose files alone made this a compose task.
                 await self._upload_environment_dir_after_start()
                 return
             if self._network_disabled:
-                self._check(await self._sandbox_exec(_OFFLINE_SETUP, shell="sh", timeout_sec=30), "cut the network")
+                await self._ensure_offline_namespace()
             if workdir := self.task_env_config.workdir:
                 self._check(await self.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/", user="root"), "create workdir")
-            if created := await self.ensure_dirs(self._mount_targets(writable_only=True)):
+            file_targets = self._user_file_mount_targets()
+            dir_targets = [t for t in self._mount_targets(writable_only=True) if t not in file_targets]
+            if created := await self.ensure_dirs(dir_targets):
                 self._check(created, "create mount directories")
+            await self._upload_user_mounts()
             await self._upload_environment_dir_after_start()
         except BaseException:
             await self.stop(delete=True)
             raise
 
+    def _validate_user_mounts(self) -> None:
+        for mount in self._host_mounts:
+            if mount.get("type") != "bind":
+                raise ValueError(
+                    f"ComputeSDK does not support user mount type {mount.get('type')!r} for {mount.get('target')!r}"
+                )
+            source = Path(mount["source"])
+            if not source.exists():
+                raise ValueError(f"User bind mount source does not exist: {source}")
+
+    def _user_file_mount_targets(self) -> set[str]:
+        return {mount["target"] for mount in self._host_mounts if Path(mount["source"]).is_file()}
+
+    async def _upload_user_mounts(self) -> None:
+        for mount in self._host_mounts:
+            source = Path(mount["source"])
+            target = mount["target"]
+            if source.is_dir():
+                await self._put_dir(source, target)
+            else:
+                await self._put_file(source, target)
+
+    async def _ensure_offline_namespace(self) -> None:
+        command = (
+            f"[ -e {_OFFLINE_NETWORK} ] && nsenter --net={_OFFLINE_NETWORK} true 2>/dev/null || ({_OFFLINE_SETUP})"
+        )
+        self._check(await self._sandbox_exec(command, shell="sh", timeout_sec=30), "cut the network")
+
+    async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
+        if self._compose is not None:
+            await self._compose.apply_network_policy(network_policy)
+            return
+        if network_policy.network_mode == NetworkMode.NO_NETWORK:
+            await self._ensure_offline_namespace()
+
+    def _sandbox_label(self) -> str:
+        base = f"{self.options.label_prefix}:{self.session_id}"
+        if self.context_id is not None:
+            return f"{base}:{self.context_id}"
+        return base
+
     async def _create_sandbox(self) -> Sandbox:
-        self._compute = Compute()
+        self._compute_key, self._compute = _acquire_compute()
         options = self.options
-        providers = options.compose_provider_order if self._compose is not None else options.provider_order
+        providers = list(options.compose_provider_order if self._compose is not None else options.provider_order)
         if self._compose is None and self._image_user is not None:
             # Harbor sets up the sandbox as root, whatever user the image declares.
             allowed = [provider for provider in providers if provider not in _IMAGE_USER_PROVIDERS]
             if not allowed:
-                raise RuntimeError(f"The image runs as {self._image_user}, and {providers} cannot run commands as root")
+                raise SandboxBuildFailedError(
+                    f"The image runs as {self._image_user}, and {providers} cannot run commands as root"
+                )
             providers = allowed
         last_error: Exception | None = None
         lifetime = options.sandbox_timeout_sec
-        for provider in providers:
+        label = self._sandbox_label()
+        for index, provider in enumerate(providers):
             if self._stopping:
                 raise RuntimeError("The environment was stopped before a sandbox was created")
             request: dict[str, Any] = {
                 "provider": provider,
-                "image": options.dind_image if self._compose is not None else self.task_env_config.docker_image,
                 "cpus": self._effective_cpus,
                 "memory_mb": self._effective_memory_mb,
                 "disk_mb": self._effective_storage_mb,
@@ -294,15 +448,38 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "timeout": min(options.lease_sec + _PENDING_CREATE_WAIT_S if options.lease_sec else lifetime, lifetime)
                 if provider in _EXTENDABLE_PROVIDERS
                 else lifetime,
-                "label": f"{options.label_prefix}:{self.session_id}",
+                "label": label,
             }
+            if self._compose is not None:
+                request["image"] = options.dind_image
+            elif options.snapshot_id:
+                request["snapshot_id"] = options.snapshot_id
+            else:
+                request["image"] = self.task_env_config.docker_image
+            if options.secrets:
+                request["secrets"] = list(options.secrets)
+            if options.region_class:
+                request["region_class"] = options.region_class
             self._create_started = asyncio.get_running_loop().time()
             try:
                 with self._log.span("create", **request):
                     sandbox = await self._compute.sandbox.create(credential_source=options.credential_source, **request)
+                if self._compose is None and await self._probe_image_identity(sandbox, provider):
+                    # Detected a non-root image USER on a provider that cannot become root; fail over.
+                    await self._destroy(self._compute, sandbox.id)
+                    remaining = [p for p in providers[index + 1 :] if p not in _IMAGE_USER_PROVIDERS]
+                    if not remaining:
+                        raise SandboxBuildFailedError(
+                            f"The image runs as {self._image_user}, and {providers} cannot run commands as root"
+                        )
+                    continue
                 rate = ((sandbox.info.raw.get("placement") or {}).get("rateUsd") or {}).get("perSecond")
                 self._log.event(
-                    "sandbox_created", sandbox_id=sandbox.id, provider=sandbox.provider, usd_per_second=rate
+                    "sandbox_created",
+                    sandbox_id=sandbox.id,
+                    provider=sandbox.provider,
+                    usd_per_second=rate,
+                    context_id=str(self.context_id) if self.context_id is not None else None,
                 )
                 return sandbox
             except (ApiError, ClientError) as error:
@@ -315,11 +492,52 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 if unknown:
                     # The create may still finish. Try elsewhere only if its lease then ends that sandbox.
                     if provider not in _EXTENDABLE_PROVIDERS or not options.lease_sec:
-                        raise
+                        raise RuntimeRequestError(str(error)) from error
                     self._unsettled.append((provider, request["label"]))
                 self.logger.warning(f"ComputeSDK could not create a sandbox on {provider}: {error}")
                 last_error = error
-        raise RuntimeError(f"No provider in {providers} could create the sandbox: {last_error}") from last_error
+        if isinstance(last_error, ClientError) and last_error.code != "create_failed":
+            raise RuntimeRequestError(
+                f"No provider in {providers} could create the sandbox: {last_error}"
+            ) from last_error
+        raise SandboxBuildFailedError(
+            f"No provider in {providers} could create the sandbox: {last_error}"
+        ) from last_error
+
+    async def _probe_image_identity(self, sandbox: Sandbox, provider: str) -> bool:
+        """Detect inherited/prebuilt image USER and WORKDIR when no local Dockerfile declared them.
+
+        Returns True when the sandbox runs as a non-root user on a provider that cannot become root,
+        signaling that create should fail over to a root-capable provider.
+        """
+        need_user = self._image_user is None and provider in _IMAGE_USER_PROVIDERS
+        need_workdir = self._image_workdir is None and not self.task_env_config.workdir
+        if not need_user and not need_workdir:
+            return False
+        try:
+            probe = await sandbox.run_command(
+                'id -u; id -un 2>/dev/null || id -u; printf "%s\\n" "$HOME"; pwd', timeout=15
+            )
+        except Exception as error:
+            self.logger.debug(f"Could not probe image identity on {provider}: {error}")
+            return False
+        if probe.exit_code != 0:
+            return False
+        lines = (probe.stdout or "").splitlines()
+        if len(lines) < 4:
+            return False
+        uid_str, uname, home, pwd = (line.strip() for line in lines[:4])
+        if need_workdir and pwd.startswith("/") and pwd != "/":
+            self._image_workdir = pwd
+        if need_user and uid_str.isdigit() and int(uid_str) != 0:
+            self._image_user = uname or uid_str
+            self._image_home = home or None
+            self.logger.info(
+                f"Detected non-root image user {self._image_user} on {provider}; "
+                "failing over to a root-capable provider"
+            )
+            return True
+        return False
 
     async def _settle_failed_create(self, compute: Compute, provider: str, label: str) -> None:
         """Destroy what a failed create left behind, which its error does not always name."""
@@ -371,6 +589,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 self._leasing = None
             sandbox, self._sandbox = self._sandbox, None
             compute, self._compute = self._compute, None
+            compute_key, self._compute_key = self._compute_key, None
             try:
                 if compute is not None:
                     for provider, label in self._unsettled:
@@ -382,7 +601,9 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                     if self.options.lease_sec:
                         await self._end_lease(sandbox)
             finally:
-                if compute is not None:
+                if compute is not None and compute_key is not None:
+                    await _release_compute(compute_key, compute)
+                elif compute is not None:
                     await compute.aclose()
 
     async def _finish_background_work(self) -> None:
@@ -565,6 +786,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 timeout_sec=timeout_sec,
                 user=user,
                 offline=self._network_disabled,
+                stream=True,
+                uncapped=self.options.uncapped_output,
             )
             span.update(exit_code=result.return_code, stdout=result.stdout, stderr=result.stderr)
         return result
@@ -583,12 +806,16 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         timeout_sec: float | None = None,
         user: str | int | None = None,
         offline: bool = False,
+        stream: bool = False,
+        uncapped: bool = False,
+        raw_errors: bool = False,
     ) -> ExecResult:
         """Run ``command`` in the sandbox itself, which for compose tasks is the Docker host."""
         sandbox = self._require_sandbox()
         marker = uuid.uuid4().hex
         env = {**(env or {}), _EXEC_ID_VAR: marker}
         script = None
+        callback = self._output_callback() if stream else None
         # Harbor means "no limit" by no timeout, so the sandbox lifetime is the only bound.
         timeout = float(timeout_sec) if timeout_sec else float(self.options.sandbox_timeout_sec)
         try:
@@ -604,15 +831,33 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             if offline:
                 command = f"nsenter --net={_OFFLINE_NETWORK} sh -c {shlex.quote(command)}"
             try:
-                if timeout > COMMAND_TIMEOUT_LIMIT_S:
-                    return await self._run_detached(command, cwd=cwd, env=env, timeout=timeout, user=user)
+                if timeout > COMMAND_TIMEOUT_LIMIT_S or uncapped:
+                    return await self._run_detached(
+                        command, cwd=cwd, env=env, timeout=timeout, user=user, callback=callback
+                    )
                 started = asyncio.get_running_loop().time()
+                run_kwargs: dict[str, Any] = {}
+                if callback is not None:
+                    run_kwargs["on_stdout"] = lambda chunk: callback(chunk, "stdout")
+                    run_kwargs["on_stderr"] = lambda chunk: callback(chunk, "stderr")
                 try:
-                    result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout)
+                    result = await sandbox.run_command(command, cwd=cwd, env=env, timeout=timeout, **run_kwargs)
                 except ApiError as error:
                     # Modal can report a command that ran out of time as a failed request.
                     if error.status >= 500 and asyncio.get_running_loop().time() - started >= timeout:
                         raise CommandTimeoutError(str(error)) from error
+                    if not raw_errors:
+                        if _is_oom_error(error):
+                            raise SandboxLikelyOutOfMemoryError(str(error)) from error
+                        if isinstance(error, SandboxNotFoundError):
+                            raise SandboxLikelyOutOfMemoryError(
+                                f"Sandbox disappeared during command: {error}"
+                            ) from error
+                        raise RuntimeRequestError(str(error)) from error
+                    raise
+                except ClientError as error:
+                    if not raw_errors:
+                        raise RuntimeRequestError(str(error)) from error
                     raise
                 if result.timed_out:
                     await self._kill_marked(marker, user)
@@ -638,6 +883,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         env: Mapping[str, str],
         timeout: float,
         user: str | int | None,
+        callback: OutputCallback | None = None,
     ) -> ExecResult:
         """Run a command longer than the platform's limit in the background and poll for its exit.
 
@@ -653,42 +899,77 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         finished = False
+        streamed_pos = {"stdout": 0, "stderr": 0}
         try:
-            launched = await sandbox.run_command(launch, cwd=cwd, env=env, timeout=60)
+            try:
+                launched = await sandbox.run_command(launch, cwd=cwd, env=env, timeout=60)
+            except SandboxNotFoundError as error:
+                raise SandboxLikelyOutOfMemoryError(f"Sandbox disappeared while starting command: {error}") from error
+            except (ApiError, ClientError) as error:
+                if _is_oom_error(error):
+                    raise SandboxLikelyOutOfMemoryError(str(error)) from error
+                raise RuntimeRequestError(str(error)) from error
             if launched.exit_code != 0:
                 raise RuntimeError(f"Could not start the command: {launched.stderr or launched.stdout}")
             last_answer = loop.time()
+            poll_interval = 2 if callback is not None else _POLL_S
             while not finished:
-                wait_s = max(1, min(_POLL_S, int(deadline - loop.time())))
+                wait_s = max(1, min(poll_interval, int(deadline - loop.time())))
                 try:
                     status = await sandbox.run_command(
                         f"i=0; while [ ! -f {run}.exit ] && [ $i -lt {wait_s} ]; do sleep 1; i=$((i+1)); done; "
                         f"cat {run}.exit 2>/dev/null || true",
-                        timeout=_POLL_S + 30,
+                        timeout=poll_interval + 30,
                     )
+                except SandboxNotFoundError as error:
+                    raise SandboxLikelyOutOfMemoryError(f"Sandbox disappeared during command: {error}") from error
                 except (ApiError, ClientError, CommandTimeoutError) as error:
+                    if _is_oom_error(error):
+                        raise SandboxLikelyOutOfMemoryError(str(error)) from error
                     transient = error.retryable if isinstance(error, ApiError) else error.code in _POLL_RETRY_CODES
                     if loop.time() >= deadline:
                         exit_code = _TIMEOUT_EXIT_CODE
                         break
                     if not transient or loop.time() - last_answer > _POLL_OUTAGE_S:
-                        raise
+                        raise RuntimeRequestError(str(error)) from error
                     self.logger.debug(f"Retrying a failed poll: {error}")
                     await asyncio.sleep(5)
                     continue
                 last_answer = loop.time()
                 if finished := bool(status.stdout.strip()):
                     exit_code = int(status.stdout)
-                elif loop.time() >= deadline:
-                    exit_code = _TIMEOUT_EXIT_CODE
-                    break
+                else:
+                    if callback is not None:
+                        await self._stream_detached_output(run, streamed_pos, callback)
+                    if loop.time() >= deadline:
+                        exit_code = _TIMEOUT_EXIT_CODE
+                        break
             if not finished:
                 await self._kill_marked(marker, user)
+            if callback is not None:
+                await self._stream_detached_output(run, streamed_pos, callback)
             stdout = (await self._read_bytes(f"{run}.out")).decode(errors="replace")
             stderr = (await self._read_bytes(f"{run}.err")).decode(errors="replace")
             return ExecResult(stdout=stdout, stderr=stderr, return_code=exit_code)
         finally:
             await self._remove(f"{run}.*")
+
+    async def _stream_detached_output(self, run: str, positions: dict[str, int], callback: OutputCallback) -> None:
+        sandbox = self._require_sandbox()
+        for stream_name, suffix in (("stdout", "out"), ("stderr", "err")):
+            pos = positions[stream_name]
+            try:
+                cmd = (
+                    f"[ -f {run}.{suffix} ] && tail -c +{pos + 1} {run}.{suffix}"
+                    f" | head -c {_WATCH_CHUNK_BYTES} | base64 || true"
+                )
+                part = await sandbox.run_command(cmd, timeout=15)
+            except Exception:
+                continue
+            data = base64.b64decode(part.stdout or "")
+            if data:
+                positions[stream_name] = pos + len(data)
+                await callback(data.decode(errors="replace"), stream_name)
 
     async def _kill_marked(self, marker: str, user: str | int | None) -> None:
         """Kill every process of a stopped command, also those that left its session or container."""
@@ -832,10 +1113,24 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         return await call()
 
     async def _transfer_exec(self, command: str) -> ExecResult:
-        result: ExecResult = await self._retry_server_error(
-            partial(self._sandbox_exec, command, shell="sh", cwd="/", timeout_sec=_TRANSFER_TIMEOUT_S)
-        )
-        return result
+        try:
+            result: ExecResult = await self._retry_server_error(
+                partial(
+                    self._sandbox_exec,
+                    command,
+                    shell="sh",
+                    cwd="/",
+                    timeout_sec=_TRANSFER_TIMEOUT_S,
+                    raw_errors=True,
+                )
+            )
+            return result
+        except SandboxNotFoundError as error:
+            raise SandboxLikelyOutOfMemoryError(f"Sandbox disappeared during transfer: {error}") from error
+        except (ApiError, ClientError) as error:
+            if _is_oom_error(error):
+                raise SandboxLikelyOutOfMemoryError(str(error)) from error
+            raise RuntimeRequestError(str(error)) from error
 
     async def _absolute(self, path: str) -> str:
         """Resolve a relative path against the task's workdir, where exec runs."""
@@ -876,17 +1171,36 @@ class _Compose(DinDComposeOps):
 
     def __init__(self, env: ComputeSDKEnvironment) -> None:
         self._env = env
+        self._use_prebuilt = False
+        self._disconnected_networks: list[str] = []
 
-    async def start(self) -> None:
+    async def start(self, *, force_build: bool = False) -> None:
         env = self._env
+        self._use_prebuilt = should_use_prebuilt_docker_image(
+            env.environment_dir,
+            docker_image=env.task_env_config.docker_image,
+            force_build=force_build,
+        )
         with env._log.span("docker_start"):
             await self._start_docker()
-        env._check(await self._host_exec(f"mkdir -p {self._COMPOSE_DIR} {self._ENVIRONMENT_DIR}"), "create directories")
-        await self._stage_file_to_host(COMPOSE_PREBUILT_PATH, f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name}")
+        await self._configure_registries()
+        self._check_build(
+            await self._host_exec(f"mkdir -p {self._COMPOSE_DIR} {self._ENVIRONMENT_DIR}"), "create directories"
+        )
+        for compose_template in (COMPOSE_PREBUILT_PATH, COMPOSE_BUILD_PATH):
+            await self._stage_file_to_host(compose_template, f"{self._COMPOSE_DIR}/{compose_template.name}")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / self._KEEPALIVE_FILE
             path.write_text(json.dumps({"services": {MAIN_SERVICE_NAME: {"command": ["sh", "-c", "sleep infinity"]}}}))
             await self._stage_file_to_host(path, f"{self._COMPOSE_DIR}/{self._KEEPALIVE_FILE}")
+            resources_path = write_resources_compose_file(
+                Path(directory) / RESOURCES_COMPOSE_NAME,
+                cpu_request=env._resource_request_value("cpu", auto_mode=ResourceMode.LIMIT),
+                cpu_limit=env._resource_limit_value("cpu", auto_mode=ResourceMode.LIMIT),
+                memory_request_mb=env._resource_request_value("memory", auto_mode=ResourceMode.LIMIT),
+                memory_limit_mb=env._resource_limit_value("memory", auto_mode=ResourceMode.LIMIT),
+            )
+            await self._stage_file_to_host(resources_path, f"{self._COMPOSE_DIR}/{RESOURCES_COMPOSE_NAME}")
         if env.environment_dir.is_dir():
             await self._stage_dir_to_host(env.environment_dir, self._ENVIRONMENT_DIR)
         for source, target in zip(env.extra_docker_compose_paths, self._extra_files(), strict=True):
@@ -896,21 +1210,103 @@ class _Compose(DinDComposeOps):
             path = write_mounts_compose_file(Path(directory) / self._MOUNTS_FILE, mounts)
             await self._stage_file_to_host(path, f"{self._COMPOSE_DIR}/{self._MOUNTS_FILE}")
         await self._stage_env_compose_file(self._COMPOSE_DIR)
-        if binds := shlex.join(mount["source"] for mount in mounts if mount["type"] == "bind"):
-            env._check(await self._host_exec(f"mkdir -p {binds} && chmod 777 {binds}"), "create bind mounts")
-        # Every service must have an image: --no-build turns a build-only service into an error.
+        file_targets = env._user_file_mount_targets()
+        dir_binds = [
+            mount["source"] for mount in mounts if mount["type"] == "bind" and mount["source"] not in file_targets
+        ]
+        if binds := shlex.join(dir_binds):
+            self._check_build(await self._host_exec(f"mkdir -p {binds} && chmod 777 {binds}"), "create bind mounts")
+        # Upload explicit user bind mounts onto the DinD host before compose up.
+        await env._upload_user_mounts()
+        build_timeout = max(round(env.task_env_config.build_timeout_sec), 300)
+        up_timeout = env.options.compose_up_timeout_sec or build_timeout
+        with env._log.span("compose_build"):
+            build_cmd = ["build", "--no-cache"] if force_build else ["build"]
+            self._check_build(await self._compose_exec(build_cmd, timeout_sec=build_timeout), "build compose images")
         with env._log.span("compose_pull"):
-            env._check(await self._compose_exec(["pull", "--policy", "missing"]), "pull compose images")
+            self._check_build(
+                await self._compose_exec(
+                    ["pull", "--policy", "missing", "--ignore-buildable"], timeout_sec=build_timeout
+                ),
+                "pull compose images",
+            )
         with env._log.span("compose_up"):
-            env._check(await self._compose_exec(["up", "-d", "--no-build"], timeout_sec=300), "start compose services")
+            self._check_build(
+                await self._compose_exec(["up", "-d", "--no-build"], timeout_sec=up_timeout),
+                "start compose services",
+            )
         await self._wait_until(
             lambda: self._compose_exec(["exec", "-T", MAIN_SERVICE_NAME, "true"], timeout_sec=10),
             self._MAIN_WAIT_S,
             "The main compose service did not start",
+            build_error=True,
         )
+        if env._network_disabled:
+            await self.apply_network_policy(env._network_policy)
         if workdir := env.task_env_config.workdir:
             make = ["exec", "-T", "-u", "root", MAIN_SERVICE_NAME, "mkdir", "-p", workdir]
             env._check(await self._compose_exec(make, timeout_sec=30), "create workdir")
+
+    @staticmethod
+    def _check_build(result: ExecResult, action: str) -> None:
+        if result.return_code != 0:
+            raise SandboxBuildFailedError(
+                f"Could not {action} (exit {result.return_code}): {result.stderr or result.stdout}"
+            )
+
+    async def _configure_registries(self) -> None:
+        options = self._env.options
+        if options.docker_config_path:
+            config_path = Path(options.docker_config_path).expanduser()
+            if not config_path.is_file():
+                raise SandboxBuildFailedError(f"Docker config file not found: {config_path}")
+            await self._stage_file_to_host(config_path, "/root/.docker/config.json")
+        for registry, creds in options.registry_auth.items():
+            username, sep, password = creds.partition(":")
+            if not sep or not username:
+                raise SandboxBuildFailedError(
+                    f"Invalid registry_auth entry for {registry!r}; expected 'username:password'"
+                )
+            result = await self._env._sandbox_exec(
+                f'printf "%s" "$HARBOR_REG_PASS" | docker login {shlex.quote(registry)} '
+                f"-u {shlex.quote(username)} --password-stdin",
+                shell="sh",
+                cwd="/",
+                env={"HARBOR_REG_PASS": password},
+                timeout_sec=60,
+            )
+            self._check_build(result, f"log in to registry {registry}")
+
+    async def apply_network_policy(self, network_policy: NetworkPolicy) -> None:
+        cid_res = await self._compose_exec(["ps", "-q", MAIN_SERVICE_NAME], timeout_sec=15)
+        self._env._check(cid_res, "find main compose container")
+        cid = (cid_res.stdout or "").strip().splitlines()[0]
+        if network_policy.network_mode == NetworkMode.NO_NETWORK:
+            fmt = "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}"
+            nets_res = await self._host_exec(
+                f"docker inspect -f {shlex.quote(fmt)} {shlex.quote(cid)}",
+                timeout_sec=15,
+            )
+            self._env._check(nets_res, "inspect main container networks")
+            networks = [net for net in (nets_res.stdout or "").split() if net and net != "none"]
+            for net in networks:
+                self._env._check(
+                    await self._host_exec(
+                        f"docker network disconnect {shlex.quote(net)} {shlex.quote(cid)}", timeout_sec=15
+                    ),
+                    f"disconnect network {net}",
+                )
+                if net not in self._disconnected_networks:
+                    self._disconnected_networks.append(net)
+        elif network_policy.network_mode == NetworkMode.PUBLIC:
+            for net in list(self._disconnected_networks):
+                self._env._check(
+                    await self._host_exec(
+                        f"docker network connect {shlex.quote(net)} {shlex.quote(cid)}", timeout_sec=15
+                    ),
+                    f"reconnect network {net}",
+                )
+            self._disconnected_networks.clear()
 
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         await self._make_dir(str(PurePosixPath(target_path).parent))
@@ -932,22 +1328,24 @@ class _Compose(DinDComposeOps):
             "(nohup dockerd-entrypoint.sh dockerd >/var/log/dockerd.log 2>&1 </dev/null &)",
             timeout_sec=60,
         )
-        self._env._check(result, "start dockerd")
+        self._check_build(result, "start dockerd")
         await self._wait_until(
             lambda: self._host_exec("docker info 2>&1 || { tail -n 20 /var/log/dockerd.log; exit 1; }", timeout_sec=15),
-            self._DOCKERD_WAIT_S,
+            self._env.options.dockerd_wait_sec,
             "The Docker daemon did not start",
+            build_error=True,
         )
 
     @staticmethod
-    async def _wait_until(probe: Any, timeout_s: float, message: str) -> None:
+    async def _wait_until(probe: Any, timeout_s: float, message: str, *, build_error: bool = False) -> None:
         deadline = asyncio.get_running_loop().time() + timeout_s
         while True:
             result = await probe()
             if result.return_code == 0:
                 return
             if asyncio.get_running_loop().time() >= deadline:
-                raise RuntimeError(f"{message}: {result.stdout} {result.stderr}")
+                exc_cls = SandboxBuildFailedError if build_error else RuntimeError
+                raise exc_cls(f"{message}: {result.stdout} {result.stderr}")
             await asyncio.sleep(2)
 
     def _mounts(self) -> list[Any]:
@@ -959,9 +1357,30 @@ class _Compose(DinDComposeOps):
             for index in range(len(self._env.extra_docker_compose_paths))
         ]
 
+    def _compose_defines_main(self) -> bool:
+        compose_path = self._env.environment_dir / COMPOSE_FILE_NAME
+        if not compose_path.is_file():
+            return False
+        try:
+            data = yaml.safe_load(compose_path.read_text())
+        except Exception:
+            return False
+        services = data.get("services") if isinstance(data, dict) else None
+        return isinstance(services, dict) and MAIN_SERVICE_NAME in services
+
     def _compose_command(self, subcommand: list[str]) -> list[str]:
-        prebuilt = self._env.task_env_config.docker_image is not None
-        files = [f"{self._COMPOSE_DIR}/{COMPOSE_PREBUILT_PATH.name if prebuilt else self._KEEPALIVE_FILE}"]
+        if self._use_prebuilt:
+            base_file = COMPOSE_PREBUILT_PATH.name
+        elif not self._env._has_compose_files:
+            base_file = COMPOSE_BUILD_PATH.name
+        elif self._compose_defines_main() or not (self._env.environment_dir / DOCKERFILE_NAME).is_file():
+            base_file = self._KEEPALIVE_FILE
+        else:
+            base_file = COMPOSE_BUILD_PATH.name
+        files = [
+            f"{self._COMPOSE_DIR}/{RESOURCES_COMPOSE_NAME}",
+            f"{self._COMPOSE_DIR}/{base_file}",
+        ]
         if (self._env.environment_dir / COMPOSE_FILE_NAME).is_file():
             files.append(f"{self._ENVIRONMENT_DIR}/{COMPOSE_FILE_NAME}")
         # Harbor's mounts come last so a task cannot replace its log directories.
@@ -975,20 +1394,33 @@ class _Compose(DinDComposeOps):
             "docker", "compose", "-p", "harbor", "--project-directory", self._ENVIRONMENT_DIR, *flags, *subcommand,
         ]  # fmt: skip
 
+    def _compose_referenced_env_vars(self) -> dict[str, str]:
+        compose_paths = [
+            self._env.environment_dir / COMPOSE_FILE_NAME,
+            *self._env.extra_docker_compose_paths,
+        ]
+        content = "\n".join(path.read_text() for path in compose_paths if path.is_file())
+        matches = re.findall(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)\b",
+            content,
+        )
+        var_names = {g1 or g2 for g1, g2 in matches}
+        return {name: value for name in var_names if (value := os.environ.get(name)) is not None}
+
     def _compose_env(self) -> dict[str, str]:
         env = self._env
         infra = ComposeInfraEnvVars(
-            # A task may name main's image by either variable, and nothing is built here.
-            main_image_name=env.task_env_config.docker_image or "harbor-main",
+            main_image_name=env.task_env_config.docker_image or f"hb__{env.environment_name}",
             context_dir=self._ENVIRONMENT_DIR,
-            prebuilt_image_name=env.task_env_config.docker_image,
+            prebuilt_image_name=env.task_env_config.docker_image if self._use_prebuilt else None,
             cpus=env._effective_cpus,
             memory=None if env._effective_memory_mb is None else f"{env._effective_memory_mb}M",
         ).to_env_dict()
         infra.update(legacy_log_mount_env_vars(self._mounts(), host_value="target"))
         # A task's Docker settings reach its container, but must not redirect this Docker CLI.
         infra.update(DOCKER_HOST="unix:///var/run/docker.sock", DOCKER_CONTEXT="default")
-        merged: dict[str, str] = merge_compose_env(user_env=env._startup_env(), infra_env=infra, logger=env.logger)
+        user_env = {**self._compose_referenced_env_vars(), **env._startup_env()}
+        merged: dict[str, str] = merge_compose_env(user_env=user_env, infra_env=infra, logger=env.logger)
         return merged
 
     async def exec(
@@ -1024,7 +1456,9 @@ class _Compose(DinDComposeOps):
         # Stopping the Docker CLI leaves the process in the container, so it carries the marker too.
         flags.append(f'-e {_EXEC_ID_VAR}="${_EXEC_ID_VAR}"')
         parts = [shlex.join(self._compose_command(["exec", "-T"])), *flags, shlex.join([service, *argv])]
-        return await self._run(" ".join(parts), exec_env, timeout_sec)
+        return await self._run(
+            " ".join(parts), exec_env, timeout_sec, stream=True, uncapped=self._env.options.uncapped_output
+        )
 
     async def main_sh(self, command: str) -> ExecResult:
         """Run a trace command as root in the main service."""
@@ -1034,9 +1468,23 @@ class _Compose(DinDComposeOps):
     async def _compose_exec(self, subcommand: list[str], timeout_sec: int | None = None) -> ExecResult:
         return await self._run(shlex.join(self._compose_command(subcommand)), {}, timeout_sec)
 
-    async def _run(self, command: str, exec_env: dict[str, str], timeout_sec: int | None) -> ExecResult:
+    async def _run(
+        self,
+        command: str,
+        exec_env: dict[str, str],
+        timeout_sec: int | None,
+        *,
+        stream: bool = False,
+        uncapped: bool = False,
+    ) -> ExecResult:
         return await self._env._sandbox_exec(
-            command, shell="sh", cwd="/", env={**self._compose_env(), **exec_env}, timeout_sec=timeout_sec
+            command,
+            shell="sh",
+            cwd="/",
+            env={**self._compose_env(), **exec_env},
+            timeout_sec=timeout_sec,
+            stream=stream,
+            uncapped=uncapped,
         )
 
     async def _host_exec(self, command: str, timeout_sec: int | None = 60) -> ExecResult:
@@ -1145,5 +1593,6 @@ def _as_user(command: str, user: str, *, keep_home: bool) -> str:
         'if setpriv --reuid "$uid" --regid "$gid" "$groups" true 2>/dev/null; then '
         'exec setpriv --reuid "$uid" --regid "$gid" "$groups" "$@"; '
         'elif [ -n "$account" ] && [ -z "$g" ]; then exec su -m -s /bin/sh -c \'exec "$@"\' -- "$account" sh "$@"; '
+        'elif chroot --userspec="$uid:$gid" / true 2>/dev/null; then exec chroot --userspec="$uid:$gid" / "$@"; '
         'else echo "cannot run as user $u: the image has no usable setpriv" >&2; exit 126; fi'
     )
