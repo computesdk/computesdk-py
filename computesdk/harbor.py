@@ -194,6 +194,11 @@ def _docker_config_secrets(config_path: Path) -> dict[str, str]:
     for entry in auths.values():
         if not isinstance(entry, dict):
             continue
+        for field in ("identitytoken", "password", "registrytoken"):
+            val = entry.get(field)
+            if isinstance(val, str) and val:
+                secrets[f"DOCKER_CONFIG_TOKEN_{idx}"] = val
+                idx += 1
         auth_b64 = entry.get("auth")
         if isinstance(auth_b64, str) and auth_b64:
             secrets[f"DOCKER_CONFIG_TOKEN_{idx}"] = auth_b64
@@ -321,11 +326,11 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 pwd = resolved.partition(":")[2] or resolved
                 if pwd:
                     reg_secrets[f"REGISTRY_PASSWORD_{i}"] = pwd
-            self._log.hide_secrets(reg_secrets)
+            self._log.hide_secrets(reg_secrets, min_chars=4)
         if self.options.docker_config_path:
             cfg = Path(self.options.docker_config_path).expanduser()
             if cfg.is_file():
-                self._log.hide_secrets(_docker_config_secrets(cfg))
+                self._log.hide_secrets(_docker_config_secrets(cfg), min_chars=4)
         self._watching: asyncio.Task[None] | None = None
         self._leasing: asyncio.Task[None] | None = None
         self._lease_ended = asyncio.Event()
@@ -410,7 +415,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             raise
         except BaseException:
             self._creating = None
-            if self._compute is not None and self._compute_key is not None:
+            if self._compute is not None and self._compute_key is not None and not self._unsettled:
                 await _release_compute(self._compute_key, self._compute)
                 self._compute = None
                 self._compute_key = None
@@ -471,7 +476,9 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             else:
                 await self._put_file(source, target)
             if self._compose is None and mount.get("read_only"):
-                res = await self._sandbox_exec(f"chmod -R a-w {shlex.quote(target)}", shell="sh", timeout_sec=30)
+                q = shlex.quote(target)
+                ro_cmd = f"(mount --bind {q} {q} && mount -o remount,ro,bind {q}) 2>/dev/null || chmod -R a-w {q}"
+                res = await self._sandbox_exec(ro_cmd, shell="sh", timeout_sec=30)
                 if res.return_code != 0:
                     raise RuntimeRequestError(f"Could not mark mount {target} read-only: {res.stderr or res.stdout}")
 
@@ -517,6 +524,8 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
         for index, provider in enumerate(providers):
             if self._stopping:
                 raise RuntimeError("The environment was stopped before a sandbox was created")
+            if self._compose is None and self._image_user is not None and provider in _IMAGE_USER_PROVIDERS:
+                continue
             request: dict[str, Any] = {
                 "provider": provider,
                 "cpus": self._effective_cpus,
@@ -619,7 +628,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 "failing over to a root-capable provider"
             )
             return True
-        if need_workdir and pwd.startswith("/") and pwd != "/" and pwd != home:
+        if need_workdir and pwd.startswith("/") and pwd != "/":
             self._image_workdir = pwd
         return False
 
@@ -695,7 +704,7 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
             creating, self._creating = self._creating, None
             try:
                 self._sandbox = await asyncio.wait_for(creating, timeout=_PENDING_CREATE_WAIT_S)
-            except Exception as error:
+            except (Exception, asyncio.CancelledError) as error:
                 self.logger.debug(f"ComputeSDK create did not finish: {error}")
         if self._watching is not None:
             self._watching.cancel()
@@ -1207,7 +1216,10 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
                 _translate_infra_error(error)
         finally:
             await self._remove(f"{parts}.*")
-        data = base64.b64decode("".join(chunks))
+        try:
+            data = base64.b64decode("".join(chunks))
+        except (binascii.Error, ValueError) as exc:
+            raise RuntimeRequestError(f"Could not decode {path}: {exc}") from exc
         if len(data) != int(size):
             raise RuntimeRequestError(f"Could not read {path}: got {len(data)} of {size} bytes")
         return data
@@ -1257,7 +1269,9 @@ class ComputeSDKEnvironment(ComposeServiceOpsMixin, BaseEnvironment):
     @staticmethod
     def _check(result: ExecResult, action: str) -> None:
         if result.return_code != 0:
-            raise RuntimeError(f"Could not {action} (exit {result.return_code}): {result.stderr or result.stdout}")
+            raise RuntimeRequestError(
+                f"Could not {action} (exit {result.return_code}): {result.stderr or result.stdout}"
+            )
 
 
 class _Compose(DinDComposeOps):
@@ -1367,7 +1381,7 @@ class _Compose(DinDComposeOps):
             config_path = Path(options.docker_config_path).expanduser()
             if not config_path.is_file():
                 raise SandboxBuildFailedError(f"Docker config file not found: {config_path}")
-            self._env._log.hide_secrets(_docker_config_secrets(config_path))
+            self._env._log.hide_secrets(_docker_config_secrets(config_path), min_chars=4)
             await self._stage_file_to_host(config_path, "/root/.docker/config.json")
         for index, (registry, raw_creds) in enumerate(options.registry_auth.items()):
             creds = _resolve_registry_creds(raw_creds)
@@ -1376,7 +1390,7 @@ class _Compose(DinDComposeOps):
                 raise SandboxBuildFailedError(
                     f"Invalid registry_auth entry for {registry!r}; expected 'username:password' or 'env:VAR_NAME'"
                 )
-            self._env._log.hide_secrets({f"REGISTRY_PASSWORD_{index}": password})
+            self._env._log.hide_secrets({f"REGISTRY_PASSWORD_{index}": password}, min_chars=4)
             result = await self._env._sandbox_exec(
                 f'printf "%s" "$HARBOR_REG_PASS" | docker login {shlex.quote(registry)} '
                 f"-u {shlex.quote(username)} --password-stdin",
@@ -1392,10 +1406,22 @@ class _Compose(DinDComposeOps):
         # inter-service container traffic and the DinD host's own provider agent unaffected.
         if network_policy.network_mode == NetworkMode.NO_NETWORK:
             cmd = (
-                "iptables -N HARBOR-EGRESS 2>/dev/null || iptables -F HARBOR-EGRESS; "
-                "iptables -A HARBOR-EGRESS -i br-+ ! -o br-+ -j DROP; "
-                "iptables -A HARBOR-EGRESS -i docker0 ! -o docker0 -j DROP; "
-                "iptables -C DOCKER-USER -j HARBOR-EGRESS 2>/dev/null || iptables -I DOCKER-USER 1 -j HARBOR-EGRESS"
+                "set -e; "
+                "uplink=$(ip route show default 2>/dev/null "
+                "| awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'); "
+                "(iptables -N HARBOR-EGRESS 2>/dev/null || iptables -F HARBOR-EGRESS) && "
+                "iptables -A HARBOR-EGRESS -i br-+ ! -o br-+ -j DROP && "
+                "iptables -A HARBOR-EGRESS -i docker0 ! -o docker0 -j DROP && "
+                '(test -z "$uplink" || iptables -A HARBOR-EGRESS ! -i "$uplink" -o "$uplink" -j DROP) && '
+                "(iptables -C DOCKER-USER -j HARBOR-EGRESS 2>/dev/null || iptables -I DOCKER-USER 1 -j HARBOR-EGRESS); "
+                "if command -v ip6tables >/dev/null 2>&1 && ip6tables -S DOCKER-USER >/dev/null 2>&1; then "
+                "(ip6tables -N HARBOR-EGRESS 2>/dev/null || ip6tables -F HARBOR-EGRESS) && "
+                "ip6tables -A HARBOR-EGRESS -i br-+ ! -o br-+ -j DROP && "
+                "ip6tables -A HARBOR-EGRESS -i docker0 ! -o docker0 -j DROP && "
+                '(test -z "$uplink" || ip6tables -A HARBOR-EGRESS ! -i "$uplink" -o "$uplink" -j DROP) && '
+                "(ip6tables -C DOCKER-USER -j HARBOR-EGRESS 2>/dev/null "
+                "|| ip6tables -I DOCKER-USER 1 -j HARBOR-EGRESS); "
+                "fi"
             )
             result = await self._host_exec(cmd, timeout_sec=15)
             if result.return_code != 0:
@@ -1404,8 +1430,13 @@ class _Compose(DinDComposeOps):
                 )
         elif network_policy.network_mode == NetworkMode.PUBLIC:
             cmd = (
+                "set -e; "
                 "while iptables -D DOCKER-USER -j HARBOR-EGRESS 2>/dev/null; do :; done; "
-                "iptables -F HARBOR-EGRESS 2>/dev/null || true"
+                "iptables -F HARBOR-EGRESS 2>/dev/null || true; "
+                "if command -v ip6tables >/dev/null 2>&1; then "
+                "while ip6tables -D DOCKER-USER -j HARBOR-EGRESS 2>/dev/null; do :; done; "
+                "ip6tables -F HARBOR-EGRESS 2>/dev/null || true; "
+                "fi"
             )
             result = await self._host_exec(cmd, timeout_sec=15)
             if result.return_code != 0:
@@ -1546,7 +1577,7 @@ class _Compose(DinDComposeOps):
         var_names.difference_update({"COMPUTESDK_API_KEY", "COMPUTE_API_KEY"})
         found = {name: value for name in var_names if (value := os.environ.get(name)) is not None}
         if found:
-            self._env._log.hide_secrets({f"COMPOSE_HOST_SECRET_{i}": val for i, val in enumerate(found.values())})
+            self._env._log.hide_secrets(found)
         return found
 
     def _compose_env(self) -> dict[str, str]:

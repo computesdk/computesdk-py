@@ -44,8 +44,8 @@ class EventLog:
         self._next_id = 0
         self.hide_secrets(os.environ)
 
-    def hide_secrets(self, env: Mapping[str, str]) -> None:
-        values = {value for name, value in env.items() if _SECRET_NAME.search(name) and len(value) >= _MIN_SECRET_CHARS}
+    def hide_secrets(self, env: Mapping[str, str], *, min_chars: int = _MIN_SECRET_CHARS) -> None:
+        values = {value for name, value in env.items() if _SECRET_NAME.search(name) and len(value) >= min_chars}
         escaped = {json.dumps(value)[1:-1] for value in values}
         # Longest first, so a secret that contains another one is replaced whole.
         self._secrets = sorted({*self._secrets, *values, *escaped}, key=lambda secret: (-len(secret), secret))

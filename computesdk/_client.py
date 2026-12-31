@@ -131,7 +131,7 @@ class PlatformClient:
         self._owns_http = http_client is None
         self._http = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(60.0, connect=15.0),
-            limits=httpx.Limits(max_connections=None, max_keepalive_connections=100),
+            limits=httpx.Limits(max_connections=500, max_keepalive_connections=250),
         )
         self._headers = headers
 

@@ -911,9 +911,13 @@ async def test_compose_dynamic_network_policy_blocks_and_restores_egress(
     env = environment(tmp_path, compose=True, network_policy=NetworkPolicy(network_mode=NetworkMode.NO_NETWORK))
     await env.start(force_build=False)
     commands = [call["command"] for call in platform.commands]
-    egress_idx = next(i for i, cmd in enumerate(commands) if "HARBOR-EGRESS" in cmd and "-j DROP" in cmd)
+    egress_cmd = next(cmd for cmd in commands if "HARBOR-EGRESS" in cmd and "-j DROP" in cmd)
+    egress_idx = commands.index(egress_cmd)
     up_idx = next(i for i, cmd in enumerate(commands) if "up -d --no-build" in cmd)
     assert egress_idx < up_idx
+    assert "set -e;" in egress_cmd and " && " in egress_cmd
+    assert "ip6tables" in egress_cmd
+    assert '! -i "$uplink" -o "$uplink" -j DROP' in egress_cmd
 
     await env.set_network_policy(NetworkPolicy(network_mode=NetworkMode.PUBLIC))
     assert any("iptables -D DOCKER-USER -j HARBOR-EGRESS" in call["command"] for call in platform.commands)
@@ -957,6 +961,7 @@ async def test_compose_interpolates_referenced_os_environ_safely(
     tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOST_TOKEN", "from-host-secret")
+    monkeypatch.setenv("MY_WORKDIR", "/workspace")
     monkeypatch.setenv("ALT_VAR", "alt-value")
     monkeypatch.setenv("COMMENT_SECRET", "do-not-leak-comment")
     monkeypatch.setenv("ESCAPED_SECRET", "do-not-leak-escaped")
@@ -970,17 +975,21 @@ async def test_compose_interpolates_referenced_os_environ_safely(
         "    command: sh -c 'echo $$ESCAPED_SECRET'\n"
         "    environment:\n"
         "      - TOKEN=${HOST_TOKEN}\n"
+        "      - WORKDIR=${MY_WORKDIR}\n"
         "      - ALT=${ALT_VAR-default}\n"
         "      - KEY=$COMPUTESDK_API_KEY\n"
     )
     await env.start(force_build=False)
     up = next(call for call in platform.commands if "up -d" in call["command"])
     assert up["env"]["HOST_TOKEN"] == "from-host-secret"
+    assert up["env"]["MY_WORKDIR"] == "/workspace"
     assert up["env"]["ALT_VAR"] == "alt-value"
     assert "COMMENT_SECRET" not in up["env"]
     assert "ESCAPED_SECRET" not in up["env"]
     assert "COMPUTESDK_API_KEY" not in up["env"]
     assert "from-host-secret" in env._log._secrets
+    # Non-secret env vars like MY_WORKDIR=/workspace must NOT be registered as secrets (N3).
+    assert "/workspace" not in env._log._secrets
     await env.stop(delete=True)
 
 
@@ -1060,25 +1069,40 @@ async def test_registry_auth_redacts_secrets_and_supports_env_ref(
     monkeypatch.setenv("GHCR_CREDS", "octocat:ghp_env_secret_999")
     docker_cfg = tmp_path / "docker-config.json"
     raw_auth = base64.b64encode(b"user:cfg_secret_777").decode()
-    docker_cfg.write_text(json.dumps({"auths": {"quay.io": {"auth": raw_auth}}}))
+    docker_cfg.write_text(
+        json.dumps(
+            {
+                "auths": {
+                    "quay.io": {
+                        "auth": raw_auth,
+                        "identitytoken": "id_tok_1234",
+                        "password": "short",
+                        "registrytoken": "reg_tok_5678",
+                    }
+                }
+            }
+        )
+    )
     env = environment(
         tmp_path,
         compose=True,
-        registry_auth={"ghcr.io": "env:GHCR_CREDS", "docker.io": "bob:literal_secret_888"},
+        registry_auth={"ghcr.io": "env:GHCR_CREDS", "docker.io": "bob:pw123"},
         docker_config_path=str(docker_cfg),
     )
     assert "ghp_env_secret_999" in env._log._secrets
-    assert "literal_secret_888" in env._log._secrets
+    assert "pw123" in env._log._secrets
     assert raw_auth in env._log._secrets
     assert "cfg_secret_777" in env._log._secrets
+    assert "id_tok_1234" in env._log._secrets
+    assert "short" in env._log._secrets
+    assert "reg_tok_5678" in env._log._secrets
     await env.start(force_build=False)
     logins = [call for call in platform.commands if "docker login" in call["command"]]
     assert len(logins) == 2
-    assert {call["env"]["HARBOR_REG_PASS"] for call in logins} == {"ghp_env_secret_999", "literal_secret_888"}
+    assert {call["env"]["HARBOR_REG_PASS"] for call in logins} == {"ghp_env_secret_999", "pw123"}
     trace = (tmp_path / "trial/computesdk/events.jsonl").read_text()
-    assert "ghp_env_secret_999" not in trace
-    assert "literal_secret_888" not in trace
-    assert "cfg_secret_777" not in trace
+    for secret in ("ghp_env_secret_999", "pw123", "cfg_secret_777", "id_tok_1234", "reg_tok_5678"):
+        assert secret not in trace
     await env.stop(delete=True)
 
 
@@ -1158,6 +1182,13 @@ async def test_transient_create_503_and_404_exec_map_to_runtime_request_error(
     platform.file_errors = [httpx.Response(500, json={"error": "io error"})] * 4
     with pytest.raises(RuntimeRequestError):
         await env2._write_bytes(b"abc", "/tmp/x")
+    # _check() and corrupt base64 in _read_bytes() must both raise RuntimeRequestError (R1-4).
+    platform.replies = [("base64 <", httpx.Response(200, json={"stdout": "3\n/tmp/bad", "stderr": "", "exitCode": 0}))]
+    platform.files["/tmp/bad"] = "!!!not-base64!!!"
+    with pytest.raises(RuntimeRequestError):
+        await env2._read_bytes("/tmp/x")
+    with pytest.raises(RuntimeRequestError):
+        env2._check(ExecResult(stdout="", stderr="disk full", return_code=1), "write /tmp/x")
     await env2.stop(delete=True)
 
 
@@ -1179,7 +1210,10 @@ async def test_mounts_allow_compose_volumes_and_enforce_single_container_read_on
         mounts=[{"type": "bind", "source": str(src), "target": "/mnt/ro.txt", "read_only": True}],
     )
     await ro_env.start(force_build=False)
-    assert any("chmod -R a-w /mnt/ro.txt" in call["command"] for call in platform.commands)
+    assert any(
+        "mount -o remount,ro,bind /mnt/ro.txt" in call["command"] and "chmod -R a-w /mnt/ro.txt" in call["command"]
+        for call in platform.commands
+    )
     await ro_env.stop(delete=True)
 
 
@@ -1197,10 +1231,11 @@ def test_as_user_includes_chroot_userspec_fallback_preserving_cwd() -> None:
     assert 'cd "$1"' in wrapped
 
 
-def test_shared_client_has_unbounded_connection_pool() -> None:
+def test_shared_client_has_bounded_high_concurrency_pool() -> None:
     client = Compute(api_key="test-key")
-    max_conn = client._client._http._transport._pool._max_connections  # type: ignore[union-attr]
-    assert max_conn is None or max_conn >= 1000
+    pool = client._client._http._transport._pool  # type: ignore[union-attr]
+    assert pool._max_connections == 500
+    assert pool._max_keepalive_connections == 250
 
 
 async def test_cancel_during_image_probe_destroys_sandbox(tmp_path: Path, platform: FakePlatform) -> None:
@@ -1214,21 +1249,63 @@ async def test_cancel_during_image_probe_destroys_sandbox(tmp_path: Path, platfo
         task_env_config=env.task_env_config,
     )
     gate = asyncio.Event()
-    orig_probe = env._probe_image_identity
 
-    async def slow_probe(sandbox: Any, provider: str) -> bool:
+    async def cancelled_probe(sandbox: Any, provider: str) -> bool:
         gate.set()
-        await asyncio.sleep(0.05)
-        return await orig_probe(sandbox, provider)
+        await asyncio.Future()  # never completes until cancelled
+        return False
 
-    env._probe_image_identity = slow_probe  # type: ignore[method-assign]
+    env._probe_image_identity = cancelled_probe  # type: ignore[method-assign]
     task = asyncio.create_task(env.start(force_build=False))
     await gate.wait()
-    task.cancel()
+    # Cancel the inner _creating task directly so it raises CancelledError before returning sandbox (N7).
+    assert env._creating is not None
+    env._creating.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     await env.stop(delete=True)
     assert platform.destroyed == ["sb"]
+
+
+async def test_failed_start_preserves_compute_to_settle_unsettled_creates(
+    tmp_path: Path, platform: FakePlatform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_DEADLINE_S", 0.05)
+    monkeypatch.setattr(import_module("computesdk.compute"), "_CREATE_POLL_S", 0.001)
+    platform.create_errors["daytona"] = refused_create()[1]
+    platform.create_errors["modal"] = httpx.Response(400, json={"error": "bad image"})
+    env = environment(tmp_path, provider_order="daytona,modal", lease_sec=900)
+    with pytest.raises(SandboxBuildFailedError):
+        await env.start(force_build=False)
+    assert env._unsettled == [("daytona", "harbor:trial-1")]
+    assert env._compute is not None
+    platform.listed = [{"id": "sb", "status": "running", "provider": "daytona", "label": "harbor:trial-1"}]
+    await env.stop(delete=True)
+    assert "sb" in platform.destroyed
+
+
+async def test_image_probe_skips_second_image_user_provider_and_keeps_home_workdir(
+    tmp_path: Path, platform: FakePlatform
+) -> None:
+    env = environment(tmp_path, provider_order="daytona,daytona,modal")
+    (tmp_path / "environment/Dockerfile").unlink()
+    env = type(env)(
+        environment_dir=env.environment_dir,
+        environment_name="task",
+        session_id="trial-1",
+        trial_paths=env.trial_paths,
+        task_env_config=env.task_env_config,
+        provider_order="daytona,daytona,modal",
+    )
+    platform.replies = [
+        ("id -u;", httpx.Response(200, json={"stdout": "1000\nagent\n/home/agent\n/home/agent\n", "exitCode": 0})),
+        ("id -u;", httpx.Response(200, json={"stdout": "0\nroot\n/root\n/root\n", "exitCode": 0})),
+    ]
+    await env.start(force_build=False)
+    # Second daytona entry must be skipped after first detects non-root user (N5).
+    assert [c["provider"] for c in platform.creates] == ["daytona", "modal"]
+    assert env._image_workdir == "/root"
+    await env.stop(delete=True)
 
 
 async def test_shared_compute_client_pool_reuses_and_closes(tmp_path: Path, platform: FakePlatform) -> None:
